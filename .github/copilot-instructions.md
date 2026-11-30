@@ -11,7 +11,6 @@ Go 实现的 atapp 应用框架库，提供应用生命周期管理、模块系�
 - 配置加载与表达式展开：`.github/skills/config-expression.md`
 - 架构与常见模式：`.github/skills/architecture.md`
 - 测试：`.github/skills/testing.md`
-- etcd_module Actor/CSP 并发迁移：`.github/skills/actor-csp-migration/SKILL.md`
 
 ## 关键规则（高优先级）
 

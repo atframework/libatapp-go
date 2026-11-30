@@ -4,7 +4,6 @@ tools_dir: ".cache/atbuild/tools"
 tools_modfile: "tools.mod"
 standalone_modules:
   - "."
-  - "etcd_module_v2/integration"
 
 proto_targets:
   - name: "libatapp-protocol"
