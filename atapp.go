@@ -3,16 +3,20 @@ package libatapp
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
+	"github.com/atframework/libatapp-go/connectors"
+	"github.com/atframework/libatapp-go/etcdcli"
+	"github.com/atframework/libatapp-go/modules"
+	bus "github.com/atframework/libatbus-go"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +52,15 @@ type AppLogInstance struct {
 	writers []log.LogWriter
 }
 
+func (appLog *AppLogInstance) close() {
+	for _, w := range appLog.writers {
+		w.Close()
+		if worker, ok := w.(interface{ AwaitClose() }); ok {
+			worker.AwaitClose()
+		}
+	}
+}
+
 func (appLog *AppLogInstance) GetLoggers() []*log.Logger {
 	if appLog == nil {
 		return nil
@@ -69,6 +82,8 @@ func CreateAppModuleBase(owner AppImpl) AppModuleBase {
 }
 
 type AppInstance struct {
+	discovery *modules.ServiceDiscoveryModule
+	transport appTransport
 	// 基础配置
 	config AppConfig
 	flags  uint64 // 原子操作的状态标志
@@ -115,11 +130,10 @@ type AppInstance struct {
 		moduleReloadCount  uint64
 	}
 
-	timeOffset time.Duration // 时间偏移
-
-	// Cached parsed id value (避免每次调用 GetId 都执行字符串解析)
-	cachedId    atomic.Uint64
-	cachedIdStr atomic.Value // stores string; empty means not cached
+	liveConfig      atomic.Pointer[runtimeConfig]
+	upgradeMode     atomic.Bool
+	reloadRequested atomic.Bool
+	loadMu          sync.Mutex
 }
 
 func CreateAppInstance() AppImpl {
@@ -144,10 +158,15 @@ func CreateAppInstance() AppImpl {
 
 	ret.flagSet = flag.NewFlagSet(
 		fmt.Sprintf("%s [options...] <start|stop|reload|run> [<custom command> [command args...]]", filepath.Base(os.Args[0])), flag.ContinueOnError)
+	ret.flagSet.Bool("upgrade", false, "preserve the registry lease during upgrade")
 	ret.flagSet.Bool("version", false, "print version and exit")
 	ret.flagSet.Bool("help", false, "print help and exit")
 	ret.flagSet.String("config", "", "config file path")
 	ret.flagSet.String("pid", "", "pid file path")
+	for alias, target := range map[string]string{"c": "config", "conf": "config", "p": "pid"} {
+		f := ret.flagSet.Lookup(target)
+		ret.flagSet.Var(f.Value, alias, f.Usage)
+	}
 	ret.flagSet.String("startup-log", "", "startup log output <\"stdout,stderr,stdsys,/path/to/file\">")
 	ret.flagSet.String("crash-output-file", "", "crash output file")
 	ret.flagSet.String("id", "", "set app id (highest priority, overrides config)")
@@ -159,37 +178,28 @@ func CreateAppInstance() AppImpl {
 	ret.config.AppVersion = "1.0.0"
 	ret.config.BuildVersion = fmt.Sprintf("libatapp-go based atapp %s %s", ret.config.AppVersion, GetBuildInfo().ToString())
 
-	runtime.SetFinalizer(ret, func(app *AppInstance) {
-		app.destroy()
-	})
-
-	// TODO: 内置公共引用层模块
+	ret.setupTransport()
 
 	return ret
 }
 
-func (app *AppInstance) destroy() {
-	if !app.IsClosed() {
-		app.close()
-	}
-
-	if app.IsInited() {
-		app.cleanup()
-	}
-
-	for _, m := range slices.Backward(app.modules) {
-		m.OnUnbind()
-	}
-
-	// TODO: endpoint 断开连接
-	// TODO: connector 清理
+// Routing reads one published configuration while the next file is being loaded.
+type runtimeConfig struct {
+	pb                      *atframe_protocol.AtappConfigure
+	id, inheritedLabelsHash uint64
+	name, hash, host        string
 }
 
-// 生成哈希码
-func (app *AppInstance) generateHashCode() {
-	hasher := sha256.New()
-	hasher.Write([]byte(fmt.Sprintf("%s_%d_%s", app.GetAppName(), app.GetId(), app.config.ExecutePath)))
-	app.config.HashCode = hex.EncodeToString(hasher.Sum(nil))
+func (app *AppInstance) runtimeConfig() runtimeConfig {
+	if v := app.liveConfig.Load(); v != nil {
+		return *v
+	}
+	cfg := app.config.ConfigPb
+	id := app.config.IdCmd
+	if id == "" {
+		id = cfg.GetId()
+	}
+	return runtimeConfig{pb: cfg, id: ConvertAppIdByString(id, cfg.GetIdMask()), name: app.config.AppName, hash: app.config.HashCode}
 }
 
 // 状态管理方法
@@ -234,25 +244,26 @@ func (app *AppInstance) InitLog(config *atframe_protocol.AtappLog) (*AppLogInsta
 		handler := log.NewLogHandlerImpl(&app.logFrameInfoCache, config.Category[i].Prefix)
 		for sinkIndex := range config.Category[i].Sink {
 			writer := log.CreateLogHandlerWriter(nil)
-			writer.MinLevel = max(globalLevel, log.ConvertLogLevel(config.Category[i].Sink[sinkIndex].Level.Min))
-			writer.MaxLevel = log.ConvertLogLevel(config.Category[i].Sink[sinkIndex].Level.Max)
+			writer.MinLevel = max(globalLevel, log.ConvertLogLevel(config.Category[i].Sink[sinkIndex].GetLevel().GetMin()))
+			writer.MaxLevel = log.ConvertLogLevel(config.Category[i].Sink[sinkIndex].GetLevel().GetMax())
 
 			if config.Category[i].Sink[sinkIndex].Type == "file" {
-				flushInterval := int64(config.Category[i].Sink[sinkIndex].GetLogBackendFile().FlushInterval.Nanos) + config.Category[i].Sink[sinkIndex].GetLogBackendFile().FlushInterval.Seconds*int64(time.Second)
+				flushInterval := config.Category[i].Sink[sinkIndex].GetLogBackendFile().GetFlushInterval().AsDuration()
 				bufferWriter, err := log.NewLogBufferedRotatingWriter(app,
 					config.Category[i].Sink[sinkIndex].GetLogBackendFile().GetFile(),
 					config.Category[i].Sink[sinkIndex].GetLogBackendFile().GetWritingAlias(),
 					config.Category[i].Sink[sinkIndex].GetLogBackendFile().GetRotate().GetSize(),
 					config.Category[i].Sink[sinkIndex].GetLogBackendFile().GetRotate().GetNumber(),
-					time.Duration(flushInterval),
+					flushInterval,
 					65536)
 				if err != nil {
+					appLog.close()
 					return nil, err
 				}
 				writer.Out = bufferWriter
-				if config.Category[i].Stacktrace.Min != "disable" {
+				if config.Category[i].GetStacktrace().GetMin() != "disable" {
 					writer.EnableStackTrace = true
-					writer.StackTraceLevel = log.ConvertLogLevel(config.Category[i].Stacktrace.Min)
+					writer.StackTraceLevel = log.ConvertLogLevel(config.Category[i].GetStacktrace().GetMin())
 				}
 				writer.AutoFlushLevel = log.ConvertLogLevel(config.Category[i].Sink[sinkIndex].GetLogBackendFile().AutoFlush)
 				handler.AppendWriter(writer)
@@ -288,10 +299,11 @@ func (app *AppInstance) InitLog(config *atframe_protocol.AtappLog) (*AppLogInsta
 	return appLog, nil
 }
 
-func (app *AppInstance) IsInited() bool  { return app.CheckFlag(libatapp_types.AppFlagInitialized) }
-func (app *AppInstance) IsRunning() bool { return app.CheckFlag(libatapp_types.AppFlagRunning) }
-func (app *AppInstance) IsClosing() bool { return app.CheckFlag(libatapp_types.AppFlagStopping) }
-func (app *AppInstance) IsClosed() bool  { return app.CheckFlag(libatapp_types.AppFlagStopped) }
+func (app *AppInstance) IsInited() bool             { return app.CheckFlag(libatapp_types.AppFlagInitialized) }
+func (app *AppInstance) IsRunning() bool            { return app.CheckFlag(libatapp_types.AppFlagRunning) }
+func (app *AppInstance) IsCurrentUpgradeMode() bool { return app.upgradeMode.Load() }
+func (app *AppInstance) IsClosing() bool            { return app.CheckFlag(libatapp_types.AppFlagStopping) }
+func (app *AppInstance) IsClosed() bool             { return app.CheckFlag(libatapp_types.AppFlagStopped) }
 
 func (app *AppInstance) AddModule(typeInst lu.TypeID, module AppModuleImpl) error {
 	if lu.IsNil(module) {
@@ -344,7 +356,7 @@ func AtappGetModule[ModuleType AppModuleImpl](app AppImpl) ModuleType {
 	return convertRet
 }
 
-func (app *AppInstance) Init(arguments []string) error {
+func (app *AppInstance) Init(arguments []string) (initErr error) {
 	if app.IsInited() {
 		return nil
 	}
@@ -370,6 +382,25 @@ func (app *AppInstance) Init(arguments []string) error {
 		app.flagSet.PrintDefaults()
 		return nil
 	}
+
+	defer func() {
+		if initErr != nil {
+			app.stopAppHandle()
+			timer := app.config.ConfigPb.GetTimer()
+			deadline := time.Now().Add(timer.GetStopTimeout().AsDuration())
+			interval := max(time.Millisecond, timer.GetStopInterval().AsDuration())
+			for {
+				remaining := time.Until(deadline)
+				if app.closeAllModules(remaining <= 0) {
+					break
+				}
+				time.Sleep(min(interval, remaining))
+			}
+			if err := app.cleanup(); err != nil {
+				initErr = errors.Join(initErr, err)
+			}
+		}
+	}()
 
 	// 初始化启动流程日志
 	if err := app.setupStartupLog(); err != nil {
@@ -399,15 +430,13 @@ func (app *AppInstance) Init(arguments []string) error {
 		return fmt.Errorf("load config failed: %w", err)
 	}
 
-	if app.config.AppName == "" {
-		app.config.AppName = fmt.Sprintf("%s-0x%x", app.GetAppName(), app.GetId())
-	}
-
-	// 生成哈希码
-	app.generateHashCode()
-
 	if app.mode == libatapp_types.AppModeCustom || app.mode == libatapp_types.AppModeStop || app.mode == libatapp_types.AppModeReload {
-		return app.sendLastCommand()
+		if err := app.sendLastCommand(); err != nil {
+			return err
+		}
+		app.stopAppHandle()
+		app.logger.close()
+		return nil
 	}
 
 	// 初始化日志
@@ -454,6 +483,10 @@ func (app *AppInstance) Init(arguments []string) error {
 	initContext, initCancel := context.WithTimeout(app.appContext, app.config.ConfigPb.GetTimer().GetInitializeTimeout().AsDuration())
 	defer initCancel()
 
+	app.transport.loop.SetBufferLimits(app.config.ConfigPb.GetBus().GetSendBufferNumber(), app.config.ConfigPb.GetBus().GetSendBufferSize())
+	if err := app.transport.bus.StartWithListener(app.appContext, app.GetId(), app.config.ConfigPb, app.listen); err != nil {
+		return fmt.Errorf("start atbus: %w", err)
+	}
 	// 初始化所有模块
 	// Setup phase
 	for _, m := range app.modules {
@@ -525,8 +558,12 @@ func (app *AppInstance) Init(arguments []string) error {
 		app.SetFlag(libatapp_types.AppFlagStopping, false)
 
 		if app.mode == libatapp_types.AppModeStart {
-			app.writePidFile()
-			app.cleanupStartupErrorFile()
+			if err := app.writePidFile(); err != nil {
+				app.GetDefaultLogger().LogError("Write PID file failed", "error", err)
+			}
+			if err := app.cleanupStartupErrorFile(); err != nil && !errors.Is(err, os.ErrNotExist) {
+				app.GetDefaultLogger().LogError("Remove startup error file failed", "error", err)
+			}
 		}
 
 		readyMessage := fmt.Sprintf("======================== App Ready ========================\nApp Version: %s\nBuild Version: %s\nExecute Path: %s\nConfig File: %s\nHash Code: %s",
@@ -546,10 +583,12 @@ func (app *AppInstance) Init(arguments []string) error {
 		app.GetDefaultLogger().LogWarn("======================== App Startup Failed ========================")
 
 		// 失败处理
-		app.Stop()
+		_ = app.Stop()
 
 		for app.IsInited() && !app.IsClosed() {
-			app.internalRunOnce(app.tickTimer)
+			if err := app.internalRunOnce(app.tickTimer); err != nil {
+				break
+			}
 		}
 
 		app.writeStartupErrorFile(maybeErr)
@@ -571,16 +610,22 @@ func (app *AppInstance) internalRunOnce(tickTimer *time.Ticker) error {
 		return nil
 	}
 
+	var done <-chan struct{}
+	if !app.IsClosing() {
+		done = app.appContext.Done()
+	}
 	select {
-	case <-app.appContext.Done():
+	case <-done:
 		break
 	case sig := <-app.signalChan:
 		if _, ok := atappSignalGetStopSigs()[sig]; ok {
 			app.GetDefaultLogger().LogInfo("Received signal, stopping...", slog.Any("signal", sig))
-			app.Stop()
+			_ = app.Stop()
 		} else if _, ok := atappSignalGetReloadSigs()[sig]; ok {
 			app.GetDefaultLogger().LogInfo("Received signal, reloading...", slog.Any("signal", sig))
-			app.Reload()
+			if err := app.Reload(); err != nil {
+				app.GetDefaultLogger().LogError("Reload failed", "error", err)
+			}
 		}
 	case <-tickTimer.C:
 		if err := app.tick(); err != nil {
@@ -591,18 +636,21 @@ func (app *AppInstance) internalRunOnce(tickTimer *time.Ticker) error {
 	flags := app.getFlags()
 	if checkFlag(flags, libatapp_types.AppFlagStopping) && !checkFlag(flags, libatapp_types.AppFlagStopped) {
 		now := app.GetSysNow()
-		if now.After(app.stopTimeout) {
+		if app.stopTimeout.IsZero() {
+			app.stopTimeout = now.Add(app.config.ConfigPb.GetTimer().GetStopTimeout().AsDuration())
+		}
+		if !now.Before(app.stopTimeout) {
 			app.SetFlag(libatapp_types.AppFlagTimeout, true)
 		}
-		forceTimeout := checkFlag(flags, libatapp_types.AppFlagTimeout)
+		forceTimeout := app.CheckFlag(libatapp_types.AppFlagTimeout)
 		if now.After(app.stopTimepoint) || forceTimeout {
 			app.stopTimepoint = now.Add(app.config.ConfigPb.GetTimer().GetStopInterval().AsDuration())
 			app.closeAllModules(forceTimeout)
 		}
 	}
 
-	if checkFlag(flags, libatapp_types.AppFlagStopped) && !checkFlag(flags, libatapp_types.AppFlagInitialized) {
-		app.cleanup()
+	if app.IsClosed() && app.IsInited() {
+		return app.cleanup()
 	}
 
 	return nil
@@ -622,16 +670,17 @@ func (app *AppInstance) Run(arguments []string) error {
 
 	// 主事件循环
 	for app.IsInited() && !app.IsClosed() {
-		app.internalRunOnce(app.tickTimer)
+		if err := app.internalRunOnce(app.tickTimer); err != nil {
+			return err
+		}
 	}
 
 	return nil
 }
 
-func (app *AppInstance) closeAllModules(forceTimeout bool) (bool, error) {
+func (app *AppInstance) closeAllModules(forceTimeout bool) bool {
 	// 设置停止标志
 	allClosed := true
-	var err error = nil
 
 	// all modules stop
 	for _, m := range slices.Backward(app.modules) {
@@ -659,31 +708,7 @@ func (app *AppInstance) closeAllModules(forceTimeout bool) (bool, error) {
 		app.SetFlag(libatapp_types.AppFlagStopped, true)
 	}
 
-	return allClosed, err
-}
-
-func (app *AppInstance) close() (bool, error) {
-	allClosed := true
-	var err error = nil
-
-	// all modules stop
-	for _, m := range slices.Backward(app.modules) {
-		if !m.IsActived() {
-			continue
-		}
-
-		moduleClosed, err := m.Stop()
-		if err != nil {
-			app.GetDefaultLogger().LogError("Module %s stop failed: %v", m.Name(), err)
-			m.Unactive()
-		} else if !moduleClosed {
-			allClosed = false
-		} else {
-			m.Unactive()
-		}
-	}
-
-	return allClosed, err
+	return allClosed
 }
 
 func (app *AppInstance) cleanup() error {
@@ -695,7 +720,11 @@ func (app *AppInstance) cleanup() error {
 		}
 	}
 
-	// TODO: cleanup event
+	app.closeTransport()
+	signal.Stop(app.signalChan)
+	if app.workerPool != nil {
+		app.workerPool.Release()
+	}
 
 	// close tick timer
 	if app.tickTimer != nil {
@@ -703,22 +732,25 @@ func (app *AppInstance) cleanup() error {
 	}
 
 	// cleanup pidfile
-	app.cleanupPidFile()
+	err := app.cleanupPidFile()
 
 	app.SetFlag(libatapp_types.AppFlagRunning, false)
 	app.SetFlag(libatapp_types.AppFlagInitialized, false)
+	app.logger.close()
 
 	// TODO: finally callback
-	return nil
+	return err
 }
 
 func (app *AppInstance) RunCommand(arguments []string) error {
 	// 分发命令处理逻辑
+	if len(arguments) == 0 {
+		return connectors.Code(-1801)
+	}
 	command := arguments[0]
 	args := arguments[1:]
 
-	app.commandManager.ExecuteCommand(app, command, args)
-	return nil
+	return app.commandManager.ExecuteCommand(app, command, args)
 }
 
 func (app *AppInstance) sendLastCommand() error {
@@ -726,18 +758,26 @@ func (app *AppInstance) sendLastCommand() error {
 		app.GetDefaultLogger().LogError("No command to send")
 		return fmt.Errorf("no command to send")
 	}
-	// TODO: 发送远程指令
+	ctx, cancel := context.WithTimeout(app.appContext, app.config.ConfigPb.GetTimer().GetInitializeTimeout().AsDuration())
+	defer cancel()
+	reply, err := connectors.RunCommand(ctx, app.GetId(), app.config.ConfigPb, app.lastCommand)
+	if err != nil {
+		return err
+	}
+	for _, line := range reply {
+		if _, err := fmt.Fprintln(os.Stdout, string(line)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 func (app *AppInstance) Stop() error {
-	if app.IsClosing() {
+	if app.SetFlag(libatapp_types.AppFlagStopping, true) {
 		return nil
 	}
 	app.GetDefaultLogger().LogWarn("======================== App Stopping ========================")
 
-	app.stopTimeout = app.GetSysNow().Add(app.config.ConfigPb.GetTimer().GetStopInterval().AsDuration())
-	app.SetFlag(libatapp_types.AppFlagStopping, true)
 	app.stopAppHandle()
 	return nil
 }
@@ -749,6 +789,10 @@ func (app *AppInstance) Reload() error {
 		return fmt.Errorf("reload config failed: %w", err)
 	}
 
+	if err := app.transport.bus.Reload(app.config.ConfigPb); err != nil {
+		return err
+	}
+	app.transport.loop.SetBufferLimits(app.config.ConfigPb.GetBus().GetSendBufferNumber(), app.config.ConfigPb.GetBus().GetSendBufferSize())
 	// 重新加载所有模块
 	for _, m := range app.modules {
 		if err := m.Reload(); err != nil {
@@ -761,34 +805,12 @@ func (app *AppInstance) Reload() error {
 }
 
 // Getter methods
-func (app *AppInstance) GetId() uint64 {
-	// Priority: -id command line > config atapp.id
-	idStr := app.config.IdCmd
-	if idStr == "" {
-		idStr = app.config.ConfigPb.GetId()
-	}
-	if idStr == "" {
-		return 0
-	}
-
-	// Return cached value if the source string hasn't changed
-	if cached, ok := app.cachedIdStr.Load().(string); ok && cached == idStr {
-		return app.cachedId.Load()
-	}
-
-	val := ConvertAppIdByString(idStr, app.config.ConfigPb.GetIdMask())
-
-	// Cache the result
-	app.cachedId.Store(val)
-	app.cachedIdStr.Store(idStr)
-	return val
-}
-
-func (app *AppInstance) GetTypeId() uint64       { return app.config.ConfigPb.GetTypeId() }
-func (app *AppInstance) GetTypeName() string     { return app.config.ConfigPb.GetTypeName() }
-func (app *AppInstance) GetAppName() string      { return app.config.AppName }
-func (app *AppInstance) GetAppIdentity() string  { return app.config.ConfigPb.GetIdentity() }
-func (app *AppInstance) GetHashCode() string     { return app.config.HashCode }
+func (app *AppInstance) GetId() uint64           { return app.runtimeConfig().id }
+func (app *AppInstance) GetTypeId() uint64       { return app.runtimeConfig().pb.GetTypeId() }
+func (app *AppInstance) GetTypeName() string     { return app.runtimeConfig().pb.GetTypeName() }
+func (app *AppInstance) GetAppName() string      { return app.runtimeConfig().name }
+func (app *AppInstance) GetAppIdentity() string  { return app.runtimeConfig().pb.GetIdentity() }
+func (app *AppInstance) GetHashCode() string     { return app.runtimeConfig().hash }
 func (app *AppInstance) GetAppVersion() string   { return app.config.AppVersion }
 func (app *AppInstance) GetBuildVersion() string { return app.config.BuildVersion }
 func (app *AppInstance) GetConfig() *AppConfig   { return &app.config }
@@ -806,7 +828,7 @@ func (app *AppInstance) LoadOriginConfigData(configFile string) (err error) {
 
 	app.GetDefaultLogger().LogInfo("Loading config from", "configFile", configFile)
 	var yamlData map[string]interface{}
-	yamlData, err = LoadConfigOriginYaml(configFile)
+	yamlData, err = loadConfigFiles(configFile)
 	if err != nil {
 		app.GetDefaultLogger().LogError("Load config failed", "error", err)
 		return
@@ -854,8 +876,7 @@ func LoadConfigFromOriginDataByPath(logger *log.Logger,
 	}
 
 	// 补全Default values
-	LoadDefaultConfigMessageFields(target, logger, existedKeys, existedSetPrefix)
-	return
+	return LoadDefaultConfigMessageFields(target, logger, existedKeys, existedSetPrefix)
 }
 
 func (app *AppInstance) LoadConfigByPath(target proto.Message,
@@ -918,6 +939,8 @@ func (app *AppInstance) LoadLogConfigByPath(target *atframe_protocol.AtappLog,
 func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string,
 	loadEnvironemntPrefix string, existedKeys *ConfigExistedIndex,
 ) (err error) {
+	app.loadMu.Lock()
+	defer app.loadMu.Unlock()
 	err = app.LoadOriginConfigData(configFile)
 	if err != nil {
 		return
@@ -933,11 +956,57 @@ func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string
 		app.GetDefaultLogger().LogError("Load config failed", "error", err)
 		return
 	}
-	app.config.ConfigPb = configPb
-
-	// Invalidate cached id (config may have changed)
-	app.cachedIdStr.Store("")
-
+	previous := app.config.ConfigPb
+	idStr := app.config.IdCmd
+	if idStr == "" {
+		idStr = configPb.GetId()
+	}
+	id := ConvertAppIdByString(idStr, configPb.GetIdMask())
+	name := app.config.AppName
+	if name == "" {
+		name = configPb.GetName()
+	}
+	if name == "" {
+		name = configPb.GetMetadata().GetName()
+	}
+	if name == "" {
+		name = fmt.Sprintf("%s-0x%x", configPb.GetTypeName(), id)
+	}
+	configPb.Name = name
+	if previous.GetHostname() != "" {
+		configPb.Hostname = previous.Hostname
+	}
+	if configPb.Hostname == "" {
+		configPb.Hostname = configPb.GetMetadata().GetName()
+	}
+	if configPb.Hostname == "" {
+		configPb.Hostname = configPb.GetRuntime().GetStatus().GetPodIp()
+	}
+	if configPb.Hostname == "" {
+		for _, ip := range strings.Split(configPb.GetRuntime().GetStatus().GetPodIps(), ",") {
+			if ip = strings.TrimSpace(ip); ip != "" {
+				configPb.Hostname = ip
+				break
+			}
+		}
+	}
+	node := bus.NewNode()
+	if configPb.Hostname != "" {
+		node.SetHostname(configPb.Hostname, false)
+	}
+	host := node.GetHostname()
+	if previous.GetIdentity() != "" {
+		configPb.Identity = previous.Identity
+	}
+	if configPb.Identity == "" {
+		exe, _ := filepath.Abs(app.config.ExecutePath)
+		_, path := configFileRule(configFile)
+		conf, _ := filepath.Abs(path)
+		input := fmt.Sprintf("%s\n%s\nid: %d\nname: %s\nhostname: %s\n", exe, conf, id, name, configPb.Hostname)
+		configPb.Identity = fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
+	}
+	h1, h2 := etcdcli.MurmurHash3X64_128([]byte(name), etcdcli.HashSeed)
+	hash := fmt.Sprintf("%016X%016X", h1, h2)
 	// 日志配置单独处理
 	configLog := &atframe_protocol.AtappLog{}
 	var logLoadEnvironemntPrefix string
@@ -955,32 +1024,23 @@ func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string
 		app.GetDefaultLogger().LogError("Load log config failed", "error", err)
 	} else {
 		app.config.ConfigLog = configLog
+		app.config.AppName = name
+		app.config.HashCode = hash
+		app.config.ConfigPb = configPb
+		labels := configPb.GetBus().GetInheritedLabels()
+		slices.Sort(labels)
+		var inheritedHash uint64
+		for _, label := range labels {
+			a, b := etcdcli.MurmurHash3X64_128([]byte(label), etcdcli.HashSeed)
+			inheritedHash ^= (a ^ b) + 0x9e3779b97f4a7c15 + (inheritedHash << 6) + (inheritedHash >> 2)
+		}
+		app.liveConfig.Store(&runtimeConfig{pb: configPb, id: id, name: name, hash: hash, host: host, inheritedLabelsHash: inheritedHash})
 	}
 
 	return
 }
 
 // 消息相关
-func (app *AppInstance) SendMessage(targetId uint64, msgType int32, data []byte) error {
-	// TODO: 实现消息发送逻辑
-	app.GetDefaultLogger().LogDebug("Sending message",
-		"targetId", targetId,
-		"type", msgType,
-		"size", len(data),
-	)
-	return nil
-}
-
-func (app *AppInstance) SendMessageByName(targetName string, msgType int32, data []byte) error {
-	// TODO: 实现按名称发送消息逻辑
-	app.GetDefaultLogger().LogDebug("Sending message",
-		"targetName", targetName,
-		"type", msgType,
-		"size", len(data),
-	)
-	return nil
-}
-
 // 事件相关
 func (app *AppInstance) SetEventHandler(eventType string, handler EventHandler) {
 	app.eventMutex.Lock()
@@ -1063,6 +1123,7 @@ func (app *AppInstance) setupOptions(arguments []string) error {
 
 	// 检查位置参数以确定命令
 	args := app.flagSet.Args()
+	app.upgradeMode.Store(app.flagSet.Lookup("upgrade").Value.String() == "true")
 	if len(args) > 0 {
 		switch args[0] {
 		case "start":
@@ -1070,9 +1131,15 @@ func (app *AppInstance) setupOptions(arguments []string) error {
 		case "stop":
 			app.mode = libatapp_types.AppModeStop
 			app.lastCommand = []string{"stop"}
+			if app.IsCurrentUpgradeMode() || slices.Contains(args[1:], "--upgrade") {
+				app.lastCommand = append(app.lastCommand, "--upgrade")
+			}
 		case "reload":
 			app.mode = libatapp_types.AppModeReload
 			app.lastCommand = []string{"reload"}
+			if app.IsCurrentUpgradeMode() || slices.Contains(args[1:], "--upgrade") {
+				app.lastCommand = append(app.lastCommand, "--upgrade")
+			}
 		case "run":
 			app.mode = libatapp_types.AppModeCustom
 			app.lastCommand = args[1:]
@@ -1096,34 +1163,23 @@ func (app *AppInstance) setupSignal() error {
 func (app *AppInstance) setupStartupLog() error {
 	if len(app.config.StartupLog) > 0 {
 		app.GetDefaultLogger().LogInfo("Setting up startup log", "config", app.config.StartupLog)
-		app.logger.loggers = nil
-
 		handler := log.NewLogHandlerImpl(&app.logFrameInfoCache, "[%P][%L](%k:%n): ")
-		for _, logFile := range app.config.StartupLog {
-			switch logFile {
-			case "stdout":
-				{
-					logHandler := log.CreateLogHandlerWriter(log.NewlogStdoutWriter())
-					handler.AppendWriter(logHandler)
-				}
+		for _, path := range app.config.StartupLog {
+			switch strings.ToLower(path) {
+			case "", "stdout":
+				handler.AppendWriter(log.CreateLogHandlerWriter(log.NewlogStdoutWriter()))
 			case "stderr":
-				{
-					logHandler := log.CreateLogHandlerWriter(log.NewlogStderrWriter())
-					handler.AppendWriter(logHandler)
-				}
-			case "stdsys":
-				{
-					// TODO 支持SYS
-				}
+				handler.AppendWriter(log.CreateLogHandlerWriter(log.NewlogStderrWriter()))
 			default:
-				{
-					out, _ := log.NewLogBufferedRotatingWriter(app,
-						fmt.Sprintf("../log/%s", logFile), "", 50*1024*1024, 1, time.Second*1, 4096)
-					handler.AppendWriter(log.CreateLogHandlerWriter(out))
+				out, err := log.NewLogBufferedRotatingWriter(app, path, "", 100*1024*1024, 1, time.Second, 4096)
+				if err != nil {
+					return err
 				}
+				app.logger.writers = append(app.logger.writers, out)
+				handler.AppendWriter(log.CreateLogHandlerWriter(out))
 			}
 		}
-		app.logger.loggers = append(app.logger.loggers, log.NewLogger(handler, app))
+		app.logger.loggers[0] = log.NewLogger(handler, app)
 	}
 
 	if app.config.CrashOutputFile != "" {
@@ -1135,12 +1191,11 @@ func (app *AppInstance) setupStartupLog() error {
 			return err
 		}
 
-		if _, err := os.Stat(app.config.CrashOutputFile); err != nil {
+		if _, err := os.Stat(app.config.CrashOutputFile); err == nil {
 			backupFile := fmt.Sprintf("%s.bak", app.config.CrashOutputFile)
-			if _, err := os.Stat(backupFile); err == nil {
-				os.Remove(backupFile)
+			if err := os.Rename(app.config.CrashOutputFile, backupFile); err != nil {
+				return err
 			}
-			os.Rename(app.config.CrashOutputFile, backupFile)
 		}
 
 		f, err := os.OpenFile(app.config.CrashOutputFile, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o666)
@@ -1150,7 +1205,7 @@ func (app *AppInstance) setupStartupLog() error {
 		}
 
 		app.GetDefaultLogger().LogInfo("Setting up crash output file", "file", app.config.CrashOutputFile)
-		err = debug.SetCrashOutput(f, debug.CrashOptions{})
+		err = errors.Join(debug.SetCrashOutput(f, debug.CrashOptions{}), f.Close())
 		if err != nil {
 			app.GetDefaultLogger().LogError("Setting up crash output file failed", "file", app.config.CrashOutputFile, "error", err)
 			return err
@@ -1161,6 +1216,10 @@ func (app *AppInstance) setupStartupLog() error {
 }
 
 func (app *AppInstance) setupLog() error {
+	if len(app.config.ConfigLog.GetCategory()) == 0 {
+		return nil
+	}
+
 	if app.config.ConfigLog == nil {
 		return fmt.Errorf("setup process error, configure not loaded")
 	}
@@ -1172,17 +1231,19 @@ func (app *AppInstance) setupLog() error {
 
 	oldLogger := app.logger
 	app.logger = appLog
-	for i := range oldLogger.writers {
-		oldLogger.writers[i].Close()
-	}
+	oldLogger.close()
 
 	return nil
 }
 
 func (app *AppInstance) setupTickTimer() error {
 	// 定时器在 Run 方法中设置
+	interval := app.config.ConfigPb.GetTimer().GetTickInterval().AsDuration()
+	if interval <= 0 {
+		return fmt.Errorf("tick_interval must be positive")
+	}
 	if app.tickTimer == nil {
-		app.tickTimer = time.NewTicker(app.config.ConfigPb.GetTimer().GetTickInterval().AsDuration())
+		app.tickTimer = time.NewTicker(interval)
 	} else {
 		app.tickTimer.Reset(app.config.ConfigPb.GetTimer().GetTickInterval().AsDuration())
 	}
@@ -1190,14 +1251,20 @@ func (app *AppInstance) setupTickTimer() error {
 }
 
 func (app *AppInstance) tick() error {
-	if app.CheckFlag(libatapp_types.AppFlagInTick) {
+	if app.SetFlag(libatapp_types.AppFlagInTick, true) {
 		return nil
 	}
 
-	app.SetFlag(libatapp_types.AppFlagInTick, true)
 	defer app.SetFlag(libatapp_types.AppFlagInTick, false)
 
 	atomic.AddUint64(&app.stats.tickCount, 1)
+
+	app.processTransport()
+	if app.reloadRequested.Swap(false) {
+		if err := app.Reload(); err != nil {
+			return err
+		}
+	}
 
 	// 处理模块的tick
 	tickContext, cancel := context.WithCancel(app.appContext)
@@ -1227,14 +1294,20 @@ func (app *AppInstance) writePidFile() error {
 
 // 辅助方法：清理PID文件
 func (app *AppInstance) cleanupPidFile() error {
-	if app.config.PidFile == "" {
+	if app.config.PidFile == "" || !app.config.ConfigPb.GetRemovePidfileAfterExit() {
 		return nil
 	}
-
-	if _, err := os.Stat(app.config.PidFile); err == nil {
-		return os.Remove(app.config.PidFile)
+	data, err := os.ReadFile(app.config.PidFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(data)) != strconv.Itoa(os.Getpid()) {
+		return nil
+	}
+	return os.Remove(app.config.PidFile)
 }
 
 // 辅助方法：写入启动失败标记文件
@@ -1244,7 +1317,9 @@ func (app *AppInstance) writeStartupErrorFile(err error) {
 	}
 
 	pidData := fmt.Sprintf("%v\n", err)
-	os.WriteFile(app.config.StartupErrorFile, []byte(pidData), 0o644)
+	if writeErr := os.WriteFile(app.config.StartupErrorFile, []byte(pidData), 0o644); writeErr != nil {
+		app.GetDefaultLogger().LogError("Write startup error file failed", "error", writeErr)
+	}
 }
 
 // 辅助方法：清理启动失败标记文件
@@ -1279,18 +1354,14 @@ func (cm *CommandManager) RegisterCommand(name string, handler CommandHandler) {
 func (cm *CommandManager) ExecuteCommand(app *AppInstance, command string, args []string) error {
 	cm.mutex.RLock()
 	handler, exists := cm.commands[command]
-	cm.mutex.RUnlock()
-
 	if !exists {
 		handler, exists = cm.commands["@OnError"]
-		if exists {
-			return handler(app, command, args)
-		} else {
-			app.GetDefaultLogger().LogError("LogError command executed: %s %v", command, args)
-			return nil
-		}
 	}
-
+	cm.mutex.RUnlock()
+	if !exists {
+		app.GetDefaultLogger().LogError("LogError command executed: %s %v", command, args)
+		return nil
+	}
 	return handler(app, command, args)
 }
 
@@ -1321,6 +1392,17 @@ func (app *AppInstance) setupCommandManager() {
 	cm.RegisterCommand("reload", func(app *AppInstance, _command string, args []string) error {
 		return app.handleReloadCommand(args)
 	})
+	for _, name := range []string{"enable-discovery", "disable-discovery", "list-discovery"} {
+		cm.RegisterCommand(name, func(app *AppInstance, command string, args []string) error {
+			lines, rc := app.discoveryCommand(append([]string{command}, args...))
+			for _, s := range lines {
+				if _, err := fmt.Fprintln(os.Stdout, s); err != nil {
+					return err
+				}
+			}
+			return rc.Err()
+		})
+	}
 	cm.RegisterCommand("@OnError", func(app *AppInstance, command string, args []string) error {
 		app.GetDefaultLogger().LogError("LogError command executed: %s %v", command, args)
 		return nil

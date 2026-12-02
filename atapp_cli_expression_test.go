@@ -1,6 +1,7 @@
 package libatapp
 
 import (
+	"github.com/stretchr/testify/require"
 	"os"
 	"testing"
 
@@ -25,7 +26,8 @@ func TestSetupOptionsConfigExpandsEnvExpression(t *testing.T) {
 // TestSetupOptionsConfigExpandsEnvWithDefault verifies ${VAR:-default} syntax for --config.
 func TestSetupOptionsConfigExpandsEnvWithDefault(t *testing.T) {
 	// Ensure the variable is unset
-	os.Unsetenv("TEST_UNSET_CONFIG_PATH")
+	t.Setenv("TEST_UNSET_CONFIG_PATH", "")
+	require.NoError(t, os.Unsetenv("TEST_UNSET_CONFIG_PATH"))
 
 	app := CreateAppInstance().(*AppInstance)
 
@@ -53,7 +55,8 @@ func TestSetupOptionsPidExpandsEnvExpression(t *testing.T) {
 
 // TestSetupOptionsPidExpandsEnvWithDefault verifies ${VAR:-default} syntax for --pid.
 func TestSetupOptionsPidExpandsEnvWithDefault(t *testing.T) {
-	os.Unsetenv("TEST_UNSET_PID_PATH")
+	t.Setenv("TEST_UNSET_PID_PATH", "")
+	require.NoError(t, os.Unsetenv("TEST_UNSET_PID_PATH"))
 
 	app := CreateAppInstance().(*AppInstance)
 
@@ -81,7 +84,8 @@ func TestSetupOptionsStartupLogExpandsEnvExpression(t *testing.T) {
 
 // TestSetupOptionsStartupLogExpandsEnvWithDefault verifies ${VAR:-default} syntax for --startup-log.
 func TestSetupOptionsStartupLogExpandsEnvWithDefault(t *testing.T) {
-	os.Unsetenv("TEST_UNSET_LOG_FILE")
+	t.Setenv("TEST_UNSET_LOG_FILE", "")
+	require.NoError(t, os.Unsetenv("TEST_UNSET_LOG_FILE"))
 
 	app := CreateAppInstance().(*AppInstance)
 
@@ -109,7 +113,8 @@ func TestSetupOptionsCrashOutputFileExpandsEnvExpression(t *testing.T) {
 
 // TestSetupOptionsCrashOutputFileExpandsEnvWithDefault verifies ${VAR:-default} syntax for --crash-output-file.
 func TestSetupOptionsCrashOutputFileExpandsEnvWithDefault(t *testing.T) {
-	os.Unsetenv("TEST_UNSET_CRASH_FILE")
+	t.Setenv("TEST_UNSET_CRASH_FILE", "")
+	require.NoError(t, os.Unsetenv("TEST_UNSET_CRASH_FILE"))
 
 	app := CreateAppInstance().(*AppInstance)
 
@@ -153,7 +158,8 @@ func TestSetupOptionsNoExpansionWhenNoEnvSyntax(t *testing.T) {
 
 // TestSetupOptionsNestedEnvExpression verifies nested ${OUTER:-${INNER:-default}} expansion.
 func TestSetupOptionsNestedEnvExpression(t *testing.T) {
-	os.Unsetenv("TEST_OUTER_VAR")
+	t.Setenv("TEST_OUTER_VAR", "")
+	require.NoError(t, os.Unsetenv("TEST_OUTER_VAR"))
 	t.Setenv("TEST_INNER_VAR", "inner_value")
 
 	app := CreateAppInstance().(*AppInstance)
@@ -182,7 +188,8 @@ func TestSetupOptionsConditionalWord(t *testing.T) {
 
 // TestSetupOptionsConditionalWordUnset verifies ${VAR:+word} produces empty when VAR is unset.
 func TestSetupOptionsConditionalWordUnset(t *testing.T) {
-	os.Unsetenv("TEST_COND_UNSET")
+	t.Setenv("TEST_COND_UNSET", "")
+	require.NoError(t, os.Unsetenv("TEST_COND_UNSET"))
 
 	app := CreateAppInstance().(*AppInstance)
 

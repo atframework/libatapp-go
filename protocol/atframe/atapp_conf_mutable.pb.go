@@ -531,6 +531,7 @@ func (_ *AtappGateway) GetTypeID() lu.TypeID {
 type Readonly_AtappGateway struct {
 	protoData            *AtappGateway
 	fieldAddress         string
+	fieldMatchScope      string
 	fieldMatchHosts      []string
 	fieldMatchNamespaces []string
 	fieldMatchLabels     map[string]string
@@ -573,6 +574,7 @@ func (r *Readonly_AtappGateway) initFromProto(src *AtappGateway) {
 		return
 	}
 	r.fieldAddress = src.GetAddress()
+	r.fieldMatchScope = src.GetMatchScope()
 	if v := src.GetMatchHosts(); len(v) != 0 {
 		copied := make([]string, len(v))
 		copy(copied, v)
@@ -604,6 +606,14 @@ func (r *Readonly_AtappGateway) GetAddress() string {
 		return zero
 	}
 	return r.fieldAddress
+}
+
+func (r *Readonly_AtappGateway) GetMatchScope() string {
+	if r == nil {
+		var zero string
+		return zero
+	}
+	return r.fieldMatchScope
 }
 
 func (r *Readonly_AtappGateway) GetMatchHosts() []string {
@@ -1575,6 +1585,7 @@ type Readonly_AtbusConfigure struct {
 	fieldAccessTokens           []string
 	fieldGateways               []*Readonly_AtappGateway
 	fieldOverwriteListenPath    bool
+	fieldInheritedLabels        []string
 	fieldTopology               *Readonly_AtbusTopology
 	fieldFirstIdleTimeout       *durationpb.Duration
 	fieldPingInterval           *durationpb.Duration
@@ -1661,6 +1672,13 @@ func (r *Readonly_AtbusConfigure) initFromProto(src *AtbusConfigure) {
 		r.fieldGateways = nil
 	}
 	r.fieldOverwriteListenPath = src.GetOverwriteListenPath()
+	if v := src.GetInheritedLabels(); len(v) != 0 {
+		copied := make([]string, len(v))
+		copy(copied, v)
+		r.fieldInheritedLabels = copied
+	} else {
+		r.fieldInheritedLabels = nil
+	}
 	if v := src.GetTopology(); v != nil {
 		r.fieldTopology = v.ToReadonly()
 	} else {
@@ -1784,6 +1802,14 @@ func (r *Readonly_AtbusConfigure) GetOverwriteListenPath() bool {
 		return zero
 	}
 	return r.fieldOverwriteListenPath
+}
+
+func (r *Readonly_AtbusConfigure) GetInheritedLabels() []string {
+	if r == nil {
+		var zero []string
+		return zero
+	}
+	return r.fieldInheritedLabels
 }
 
 func (r *Readonly_AtbusConfigure) GetTopology() *Readonly_AtbusTopology {
@@ -2066,6 +2092,57 @@ func (m *AtbusConfigure) RemoveLastGateways() {
 	}
 	if len(m.Gateways) != 0 {
 		m.Gateways = m.Gateways[:len(m.Gateways)-1]
+	}
+}
+
+// ===== Mutable methods for AtbusConfigure ===== Repeated =====
+func (m *AtbusConfigure) MutableInheritedLabels() []string {
+	if m.InheritedLabels == nil {
+		m.InheritedLabels = []string{}
+	}
+	return m.InheritedLabels
+}
+
+// ===== ReverseIfNil methods for AtbusConfigure ===== Repeated =====
+func (m *AtbusConfigure) ReverseIfNilInheritedLabels(l int) []string {
+	if m.InheritedLabels == nil {
+		m.InheritedLabels = make([]string, 0, l)
+	}
+	return m.InheritedLabels
+}
+
+// ===== Append methods for AtbusConfigure ===== Repeated =====
+func (m *AtbusConfigure) AppendInheritedLabels(d string) {
+	if m.InheritedLabels == nil {
+		m.InheritedLabels = []string{}
+	}
+	m.InheritedLabels = append(m.InheritedLabels, d)
+}
+
+// ===== Append methods for AtbusConfigure ===== Repeated =====
+func (m *AtbusConfigure) AppendAndReverseInheritedLabels(l int, d string) {
+	if m.InheritedLabels == nil {
+		m.InheritedLabels = make([]string, 0, l)
+	}
+	m.InheritedLabels = append(m.InheritedLabels, d)
+}
+
+// ===== Merge methods for AtbusConfigure ===== Repeated =====
+func (m *AtbusConfigure) MergeInheritedLabels(d []string) []string {
+	if m.InheritedLabels == nil {
+		m.InheritedLabels = []string{}
+	}
+	m.InheritedLabels = append(m.InheritedLabels, d...)
+	return m.InheritedLabels
+}
+
+// ===== RemoveLast methods for AtbusConfigure ===== Repeated =====
+func (m *AtbusConfigure) RemoveLastInheritedLabels() {
+	if m.InheritedLabels == nil {
+		m.InheritedLabels = []string{}
+	}
+	if len(m.InheritedLabels) != 0 {
+		m.InheritedLabels = m.InheritedLabels[:len(m.InheritedLabels)-1]
 	}
 }
 
@@ -4091,28 +4168,24 @@ func (_ *AtappEtcdSsl) GetTypeID() lu.TypeID {
 
 // ===== Readonly wrapper for AtappEtcdSsl ===== Message ====
 type Readonly_AtappEtcdSsl struct {
-	protoData                     *AtappEtcdSsl
-	fieldEnableAlpn               bool
-	fieldVerifyPeer               bool
-	fieldSslMinVersion            string
-	fieldSslClientCert            string
-	fieldSslClientCertType        string
-	fieldSslClientKey             string
-	fieldSslClientKeyType         string
-	fieldSslClientKeyPasswd       string
-	fieldSslCaCert                string
-	fieldSslClientTlsauthUsername string
-	fieldSslClientTlsauthPassword string
-	fieldSslProxyCert             string
-	fieldSslProxyCertType         string
-	fieldSslProxyKey              string
-	fieldSslProxyKeyType          string
-	fieldSslProxyKeyPasswd        string
-	fieldSslProxyCaCert           string
-	fieldSslProxyTlsauthUsername  string
-	fieldSslProxyTlsauthPassword  string
-	fieldSslCipherList            string
-	fieldSslCipherListTls13       string
+	protoData               *AtappEtcdSsl
+	fieldEnableAlpn         bool
+	fieldVerifyPeer         bool
+	fieldSslMinVersion      string
+	fieldSslClientCert      string
+	fieldSslClientCertType  string
+	fieldSslClientKey       string
+	fieldSslClientKeyType   string
+	fieldSslClientKeyPasswd string
+	fieldSslCaCert          string
+	fieldSslProxyCert       string
+	fieldSslProxyCertType   string
+	fieldSslProxyKey        string
+	fieldSslProxyKeyType    string
+	fieldSslProxyKeyPasswd  string
+	fieldSslProxyCaCert     string
+	fieldSslCipherList      string
+	fieldSslCipherListTls13 string
 }
 
 func (r *Readonly_AtappEtcdSsl) ReadonlyProtoReflect() innerFile_atframe_atapp_conf_protoReadonlyMessage {
@@ -4160,16 +4233,12 @@ func (r *Readonly_AtappEtcdSsl) initFromProto(src *AtappEtcdSsl) {
 	r.fieldSslClientKeyType = src.GetSslClientKeyType()
 	r.fieldSslClientKeyPasswd = src.GetSslClientKeyPasswd()
 	r.fieldSslCaCert = src.GetSslCaCert()
-	r.fieldSslClientTlsauthUsername = src.GetSslClientTlsauthUsername()
-	r.fieldSslClientTlsauthPassword = src.GetSslClientTlsauthPassword()
 	r.fieldSslProxyCert = src.GetSslProxyCert()
 	r.fieldSslProxyCertType = src.GetSslProxyCertType()
 	r.fieldSslProxyKey = src.GetSslProxyKey()
 	r.fieldSslProxyKeyType = src.GetSslProxyKeyType()
 	r.fieldSslProxyKeyPasswd = src.GetSslProxyKeyPasswd()
 	r.fieldSslProxyCaCert = src.GetSslProxyCaCert()
-	r.fieldSslProxyTlsauthUsername = src.GetSslProxyTlsauthUsername()
-	r.fieldSslProxyTlsauthPassword = src.GetSslProxyTlsauthPassword()
 	r.fieldSslCipherList = src.GetSslCipherList()
 	r.fieldSslCipherListTls13 = src.GetSslCipherListTls13()
 }
@@ -4246,22 +4315,6 @@ func (r *Readonly_AtappEtcdSsl) GetSslCaCert() string {
 	return r.fieldSslCaCert
 }
 
-func (r *Readonly_AtappEtcdSsl) GetSslClientTlsauthUsername() string {
-	if r == nil {
-		var zero string
-		return zero
-	}
-	return r.fieldSslClientTlsauthUsername
-}
-
-func (r *Readonly_AtappEtcdSsl) GetSslClientTlsauthPassword() string {
-	if r == nil {
-		var zero string
-		return zero
-	}
-	return r.fieldSslClientTlsauthPassword
-}
-
 func (r *Readonly_AtappEtcdSsl) GetSslProxyCert() string {
 	if r == nil {
 		var zero string
@@ -4308,22 +4361,6 @@ func (r *Readonly_AtappEtcdSsl) GetSslProxyCaCert() string {
 		return zero
 	}
 	return r.fieldSslProxyCaCert
-}
-
-func (r *Readonly_AtappEtcdSsl) GetSslProxyTlsauthUsername() string {
-	if r == nil {
-		var zero string
-		return zero
-	}
-	return r.fieldSslProxyTlsauthUsername
-}
-
-func (r *Readonly_AtappEtcdSsl) GetSslProxyTlsauthPassword() string {
-	if r == nil {
-		var zero string
-		return zero
-	}
-	return r.fieldSslProxyTlsauthPassword
 }
 
 func (r *Readonly_AtappEtcdSsl) GetSslCipherList() string {
@@ -4494,6 +4531,7 @@ func (_ *AtappEtcdKeepalive) GetTypeID() lu.TypeID {
 // ===== Readonly wrapper for AtappEtcdKeepalive ===== Message ====
 type Readonly_AtappEtcdKeepalive struct {
 	protoData          *AtappEtcdKeepalive
+	fieldEnabled       bool
 	fieldTimeout       *durationpb.Duration
 	fieldTtl           *durationpb.Duration
 	fieldRetryInterval *durationpb.Duration
@@ -4535,6 +4573,7 @@ func (r *Readonly_AtappEtcdKeepalive) initFromProto(src *AtappEtcdKeepalive) {
 	if r == nil || src == nil {
 		return
 	}
+	r.fieldEnabled = src.GetEnabled()
 	if v := src.GetTimeout(); v != nil {
 		r.fieldTimeout = proto.Clone(v).(*durationpb.Duration)
 	} else {
@@ -4550,6 +4589,14 @@ func (r *Readonly_AtappEtcdKeepalive) initFromProto(src *AtappEtcdKeepalive) {
 	} else {
 		r.fieldRetryInterval = nil
 	}
+}
+
+func (r *Readonly_AtappEtcdKeepalive) GetEnabled() bool {
+	if r == nil {
+		var zero bool
+		return zero
+	}
+	return r.fieldEnabled
 }
 
 func (r *Readonly_AtappEtcdKeepalive) GetTimeout() *durationpb.Duration {
@@ -4909,6 +4956,7 @@ func (_ *AtappEtcdWatcher) GetTypeID() lu.TypeID {
 // ===== Readonly wrapper for AtappEtcdWatcher ===== Message ====
 type Readonly_AtappEtcdWatcher struct {
 	protoData                  *AtappEtcdWatcher
+	fieldEnabled               bool
 	fieldRetryInterval         *durationpb.Duration
 	fieldRequestTimeout        *durationpb.Duration
 	fieldGetRequestTimeout_    *durationpb.Duration
@@ -4952,6 +5000,7 @@ func (r *Readonly_AtappEtcdWatcher) initFromProto(src *AtappEtcdWatcher) {
 	if r == nil || src == nil {
 		return
 	}
+	r.fieldEnabled = src.GetEnabled()
 	if v := src.GetRetryInterval(); v != nil {
 		r.fieldRetryInterval = proto.Clone(v).(*durationpb.Duration)
 	} else {
@@ -4977,6 +5026,14 @@ func (r *Readonly_AtappEtcdWatcher) initFromProto(src *AtappEtcdWatcher) {
 	} else {
 		r.fieldStartupRandomDelayMax = nil
 	}
+}
+
+func (r *Readonly_AtappEtcdWatcher) GetEnabled() bool {
+	if r == nil {
+		var zero bool
+		return zero
+	}
+	return r.fieldEnabled
 }
 
 func (r *Readonly_AtappEtcdWatcher) GetRetryInterval() *durationpb.Duration {
@@ -5604,13 +5661,14 @@ func (_ *AtappWorkerPool) GetTypeID() lu.TypeID {
 
 // ===== Readonly wrapper for AtappWorkerPool ===== Message ====
 type Readonly_AtappWorkerPool struct {
-	protoData            *AtappWorkerPool
-	fieldQueueSize       uint32
-	fieldTickMinInterval *durationpb.Duration
-	fieldTickMaxInterval *durationpb.Duration
-	fieldWorkerNumberMin uint32
-	fieldWorkerNumberMax uint32
-	fieldScalingRules    *Readonly_AtappWorkerScaling
+	protoData                 *AtappWorkerPool
+	fieldQueueSize            uint32
+	fieldTickMinInterval      *durationpb.Duration
+	fieldTickMaxInterval      *durationpb.Duration
+	fieldTickPreserveInterval *durationpb.Duration
+	fieldWorkerNumberMin      uint32
+	fieldWorkerNumberMax      uint32
+	fieldScalingRules         *Readonly_AtappWorkerScaling
 }
 
 func (r *Readonly_AtappWorkerPool) ReadonlyProtoReflect() innerFile_atframe_atapp_conf_protoReadonlyMessage {
@@ -5660,6 +5718,11 @@ func (r *Readonly_AtappWorkerPool) initFromProto(src *AtappWorkerPool) {
 	} else {
 		r.fieldTickMaxInterval = nil
 	}
+	if v := src.GetTickPreserveInterval(); v != nil {
+		r.fieldTickPreserveInterval = proto.Clone(v).(*durationpb.Duration)
+	} else {
+		r.fieldTickPreserveInterval = nil
+	}
 	r.fieldWorkerNumberMin = src.GetWorkerNumberMin()
 	r.fieldWorkerNumberMax = src.GetWorkerNumberMax()
 	if v := src.GetScalingRules(); v != nil {
@@ -5691,6 +5754,14 @@ func (r *Readonly_AtappWorkerPool) GetTickMaxInterval() *durationpb.Duration {
 		return zero
 	}
 	return r.fieldTickMaxInterval
+}
+
+func (r *Readonly_AtappWorkerPool) GetTickPreserveInterval() *durationpb.Duration {
+	if r == nil {
+		var zero *durationpb.Duration
+		return zero
+	}
+	return r.fieldTickPreserveInterval
 }
 
 func (r *Readonly_AtappWorkerPool) GetWorkerNumberMin() uint32 {
@@ -5731,6 +5802,14 @@ func (m *AtappWorkerPool) MutableTickMaxInterval() *durationpb.Duration {
 		m.TickMaxInterval = new(durationpb.Duration)
 	}
 	return m.TickMaxInterval
+}
+
+// ===== Mutable methods for AtappWorkerPool ===== Message =====
+func (m *AtappWorkerPool) MutableTickPreserveInterval() *durationpb.Duration {
+	if m.TickPreserveInterval == nil {
+		m.TickPreserveInterval = new(durationpb.Duration)
+	}
+	return m.TickPreserveInterval
 }
 
 // ===== Mutable methods for AtappWorkerPool ===== Message =====
@@ -6064,10 +6143,9 @@ type Readonly_AtappMetadata struct {
 	fieldApiVersion    string
 	fieldKind          string
 	fieldGroup         string
+	fieldScope         string
 	fieldName          string
 	fieldNamespaceName string
-	fieldUid           string
-	fieldServiceSubset string
 	fieldLabels        map[string]string
 }
 
@@ -6110,10 +6188,9 @@ func (r *Readonly_AtappMetadata) initFromProto(src *AtappMetadata) {
 	r.fieldApiVersion = src.GetApiVersion()
 	r.fieldKind = src.GetKind()
 	r.fieldGroup = src.GetGroup()
+	r.fieldScope = src.GetScope()
 	r.fieldName = src.GetName()
 	r.fieldNamespaceName = src.GetNamespaceName()
-	r.fieldUid = src.GetUid()
-	r.fieldServiceSubset = src.GetServiceSubset()
 	if v := src.GetLabels(); len(v) != 0 {
 		copied := make(map[string]string, len(v))
 		for mk, mv := range v {
@@ -6149,6 +6226,14 @@ func (r *Readonly_AtappMetadata) GetGroup() string {
 	return r.fieldGroup
 }
 
+func (r *Readonly_AtappMetadata) GetScope() string {
+	if r == nil {
+		var zero string
+		return zero
+	}
+	return r.fieldScope
+}
+
 func (r *Readonly_AtappMetadata) GetName() string {
 	if r == nil {
 		var zero string
@@ -6163,22 +6248,6 @@ func (r *Readonly_AtappMetadata) GetNamespaceName() string {
 		return zero
 	}
 	return r.fieldNamespaceName
-}
-
-func (r *Readonly_AtappMetadata) GetUid() string {
-	if r == nil {
-		var zero string
-		return zero
-	}
-	return r.fieldUid
-}
-
-func (r *Readonly_AtappMetadata) GetServiceSubset() string {
-	if r == nil {
-		var zero string
-		return zero
-	}
-	return r.fieldServiceSubset
 }
 
 func (r *Readonly_AtappMetadata) GetLabels() map[string]string {
@@ -6710,6 +6779,95 @@ func (m *AtappResource) MutableRequests() *AtappResourceGroup {
 	return m.Requests
 }
 
+// ===== Clone methods for AtappDebug ===== Message ====
+func (m *AtappDebug) Clone() *AtappDebug {
+	if m == nil {
+		return new(AtappDebug)
+	}
+	return proto.Clone(m).(*AtappDebug)
+}
+
+// ===== Merge methods for AtappDebug ===== Message ====
+func (m *AtappDebug) Merge(src *AtappDebug) {
+	if m == nil {
+		return
+	}
+	proto.Merge(m, src)
+}
+
+// ===== SlogValue methods for AtappDebug ===== Message ====
+func (m *AtappDebug) LogValue() slog.Value {
+	return slog.StringValue(pu.MessageReadableTextIndent(m))
+}
+
+// ===== GetMessageReflectType methods for AtappDebug ===== Message =====
+func (_ *AtappDebug) GetTypeID() lu.TypeID {
+	return lu.GetTypeIDOf[AtappDebug]()
+}
+
+// ===== Readonly wrapper for AtappDebug ===== Message ====
+type Readonly_AtappDebug struct {
+	protoData                *AtappDebug
+	fieldWindowsMinidumpPath string
+	fieldWindowsMinidumpMode AtappDebugWindowsMinidumpMode
+}
+
+func (r *Readonly_AtappDebug) ReadonlyProtoReflect() innerFile_atframe_atapp_conf_protoReadonlyMessage {
+	if r == nil || r.protoData == nil {
+		return nil
+	}
+	return r.protoData.ProtoReflect()
+}
+
+func (m *AtappDebug) ToReadonly() *Readonly_AtappDebug {
+	if m == nil {
+		return nil
+	}
+	clone := m.Clone()
+	ro := &Readonly_AtappDebug{protoData: clone}
+	ro.initFromProto(clone)
+	return ro
+}
+
+func (r *Readonly_AtappDebug) CloneMessage() *AtappDebug {
+	if r == nil {
+		return new(AtappDebug)
+	}
+	return r.protoData.Clone()
+}
+
+func (r *Readonly_AtappDebug) ToMessage() *AtappDebug {
+	return r.CloneMessage()
+}
+
+func (r Readonly_AtappDebug) LogValue() slog.Value {
+	return r.protoData.LogValue()
+}
+
+func (r *Readonly_AtappDebug) initFromProto(src *AtappDebug) {
+	if r == nil || src == nil {
+		return
+	}
+	r.fieldWindowsMinidumpPath = src.GetWindowsMinidumpPath()
+	r.fieldWindowsMinidumpMode = src.GetWindowsMinidumpMode()
+}
+
+func (r *Readonly_AtappDebug) GetWindowsMinidumpPath() string {
+	if r == nil {
+		var zero string
+		return zero
+	}
+	return r.fieldWindowsMinidumpPath
+}
+
+func (r *Readonly_AtappDebug) GetWindowsMinidumpMode() AtappDebugWindowsMinidumpMode {
+	if r == nil {
+		var zero AtappDebugWindowsMinidumpMode
+		return zero
+	}
+	return r.fieldWindowsMinidumpMode
+}
+
 // ===== Clone methods for AtappConfigure ===== Message ====
 func (m *AtappConfigure) Clone() *AtappConfigure {
 	if m == nil {
@@ -6747,12 +6905,14 @@ type Readonly_AtappConfigure struct {
 	fieldArea                   *Readonly_AtappArea
 	fieldMetadata               *Readonly_AtappMetadata
 	fieldRuntime                *Readonly_AtappRuntime
+	fieldDebug                  *Readonly_AtappDebug
 	fieldHostname               string
 	fieldIdentity               string
 	fieldRemovePidfileAfterExit bool
 	fieldTimer                  *Readonly_AtappTimer
 	fieldBus                    *Readonly_AtbusConfigure
 	fieldEtcd                   *Readonly_AtappEtcd
+	fieldExternalDiscovery      []*Readonly_AtappEtcd
 	fieldWorkerPool             *Readonly_AtappWorkerPool
 }
 
@@ -6812,6 +6972,11 @@ func (r *Readonly_AtappConfigure) initFromProto(src *AtappConfigure) {
 	} else {
 		r.fieldRuntime = nil
 	}
+	if v := src.GetDebug(); v != nil {
+		r.fieldDebug = v.ToReadonly()
+	} else {
+		r.fieldDebug = nil
+	}
 	r.fieldHostname = src.GetHostname()
 	r.fieldIdentity = src.GetIdentity()
 	r.fieldRemovePidfileAfterExit = src.GetRemovePidfileAfterExit()
@@ -6829,6 +6994,19 @@ func (r *Readonly_AtappConfigure) initFromProto(src *AtappConfigure) {
 		r.fieldEtcd = v.ToReadonly()
 	} else {
 		r.fieldEtcd = nil
+	}
+	if v := src.GetExternalDiscovery(); len(v) != 0 {
+		out := make([]*Readonly_AtappEtcd, 0, len(v))
+		for _, item := range v {
+			if item == nil {
+				out = append(out, nil)
+				continue
+			}
+			out = append(out, item.ToReadonly())
+		}
+		r.fieldExternalDiscovery = out
+	} else {
+		r.fieldExternalDiscovery = nil
 	}
 	if v := src.GetWorkerPool(); v != nil {
 		r.fieldWorkerPool = v.ToReadonly()
@@ -6901,6 +7079,14 @@ func (r *Readonly_AtappConfigure) GetRuntime() *Readonly_AtappRuntime {
 	return r.fieldRuntime
 }
 
+func (r *Readonly_AtappConfigure) GetDebug() *Readonly_AtappDebug {
+	if r == nil {
+		var zero *Readonly_AtappDebug
+		return zero
+	}
+	return r.fieldDebug
+}
+
 func (r *Readonly_AtappConfigure) GetHostname() string {
 	if r == nil {
 		var zero string
@@ -6949,6 +7135,14 @@ func (r *Readonly_AtappConfigure) GetEtcd() *Readonly_AtappEtcd {
 	return r.fieldEtcd
 }
 
+func (r *Readonly_AtappConfigure) GetExternalDiscovery() []*Readonly_AtappEtcd {
+	if r == nil {
+		var zero []*Readonly_AtappEtcd
+		return zero
+	}
+	return r.fieldExternalDiscovery
+}
+
 func (r *Readonly_AtappConfigure) GetWorkerPool() *Readonly_AtappWorkerPool {
 	if r == nil {
 		var zero *Readonly_AtappWorkerPool
@@ -6982,6 +7176,14 @@ func (m *AtappConfigure) MutableRuntime() *AtappRuntime {
 }
 
 // ===== Mutable methods for AtappConfigure ===== Message =====
+func (m *AtappConfigure) MutableDebug() *AtappDebug {
+	if m.Debug == nil {
+		m.Debug = new(AtappDebug)
+	}
+	return m.Debug
+}
+
+// ===== Mutable methods for AtappConfigure ===== Message =====
 func (m *AtappConfigure) MutableTimer() *AtappTimer {
 	if m.Timer == nil {
 		m.Timer = new(AtappTimer)
@@ -7003,6 +7205,67 @@ func (m *AtappConfigure) MutableEtcd() *AtappEtcd {
 		m.Etcd = new(AtappEtcd)
 	}
 	return m.Etcd
+}
+
+// ===== Mutable methods for AtappConfigure ===== Repeated =====
+func (m *AtappConfigure) MutableExternalDiscovery() []*AtappEtcd {
+	if m.ExternalDiscovery == nil {
+		m.ExternalDiscovery = []*AtappEtcd{}
+	}
+	return m.ExternalDiscovery
+}
+
+// ===== ReverseIfNil methods for AtappConfigure ===== Repeated =====
+func (m *AtappConfigure) ReverseIfNilExternalDiscovery(l int) []*AtappEtcd {
+	if m.ExternalDiscovery == nil {
+		m.ExternalDiscovery = make([]*AtappEtcd, 0, l)
+	}
+	return m.ExternalDiscovery
+}
+
+// ===== Append methods for AtappConfigure ===== Repeated =====
+func (m *AtappConfigure) AppendExternalDiscovery(d *AtappEtcd) {
+	if m.ExternalDiscovery == nil {
+		m.ExternalDiscovery = []*AtappEtcd{}
+	}
+	m.ExternalDiscovery = append(m.ExternalDiscovery, d)
+}
+
+// ===== Append methods for AtappConfigure ===== Repeated =====
+func (m *AtappConfigure) AppendAndReverseExternalDiscovery(l int, d *AtappEtcd) {
+	if m.ExternalDiscovery == nil {
+		m.ExternalDiscovery = make([]*AtappEtcd, 0, l)
+	}
+	m.ExternalDiscovery = append(m.ExternalDiscovery, d)
+}
+
+// ===== Add methods for AtappConfigure ===== Repeated =====
+func (m *AtappConfigure) AddExternalDiscovery() *AtappEtcd {
+	if m.ExternalDiscovery == nil {
+		m.ExternalDiscovery = []*AtappEtcd{}
+	}
+	addValue := new(AtappEtcd)
+	m.ExternalDiscovery = append(m.ExternalDiscovery, addValue)
+	return addValue
+}
+
+// ===== Merge methods for AtappConfigure ===== Repeated =====
+func (m *AtappConfigure) MergeExternalDiscovery(d []*AtappEtcd) []*AtappEtcd {
+	if m.ExternalDiscovery == nil {
+		m.ExternalDiscovery = []*AtappEtcd{}
+	}
+	m.ExternalDiscovery = append(m.ExternalDiscovery, d...)
+	return m.ExternalDiscovery
+}
+
+// ===== RemoveLast methods for AtappConfigure ===== Repeated =====
+func (m *AtappConfigure) RemoveLastExternalDiscovery() {
+	if m.ExternalDiscovery == nil {
+		m.ExternalDiscovery = []*AtappEtcd{}
+	}
+	if len(m.ExternalDiscovery) != 0 {
+		m.ExternalDiscovery = m.ExternalDiscovery[:len(m.ExternalDiscovery)-1]
+	}
 }
 
 // ===== Mutable methods for AtappConfigure ===== Message =====

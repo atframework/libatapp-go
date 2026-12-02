@@ -1,7 +1,11 @@
 package libatapp
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func BenchmarkAppCreation(b *testing.B) {
@@ -13,11 +17,22 @@ func BenchmarkAppCreation(b *testing.B) {
 
 func BenchmarkTick(b *testing.B) {
 	app := CreateAppInstance().(*AppInstance)
-	app.Init(nil)
+	dir := b.TempDir()
+	conf := filepath.Join(dir, "bench.yaml")
+	require.NoError(b, os.WriteFile(conf, []byte("atapp:\n  id: '42'\n  name: bench\n"), 0600))
+	require.NoError(b, app.Init([]string{"--config", conf, "--pid", filepath.Join(dir, "bench.pid"), "start"}))
+	b.Cleanup(func() {
+		require.NoError(b, app.Stop())
+		for app.IsInited() {
+			require.NoError(b, app.RunOnce(app.tickTimer))
+		}
+	})
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		app.tick()
+		if err := app.tick(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

@@ -2,13 +2,13 @@ package libatapp
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	lu "github.com/atframework/atframe-utils-go/lang_utility"
 	log "github.com/atframework/atframe-utils-go/log"
@@ -238,53 +238,61 @@ func skipSpace(str string) string {
 
 // pickNumber 解析数字并处理负数和十六进制、八进制等
 func pickNumber(str string, ignoreNegative bool) (int64, string, error) {
-	// 处理负号
 	negative := false
-	if len(str) > 0 && str[0] == '-' {
-		negative = true
+	for strings.HasPrefix(str, "-") {
+		negative = !negative
 		str = str[1:]
-		str = skipSpace(str)
 	}
-
-	var val int64
-	index := 0
-
-	base := int64(10)
-	if strings.HasPrefix(str, "0x") || strings.HasPrefix(str, "0X") {
-		str = str[2:]
-		base = 16
-	} else if strings.HasPrefix(str, "0o") || strings.HasPrefix(str, "0O") {
-		str = str[2:]
-		base = 8
+	base := uint64(10)
+	switch {
+	case strings.HasPrefix(str, "0x"), strings.HasPrefix(str, "0X"):
+		base, str = 16, str[2:]
+	case strings.HasPrefix(str, "0o"), strings.HasPrefix(str, "0O"):
+		base, str = 8, str[2:]
+	case strings.HasPrefix(str, "\\"):
+		base, str = 8, str[1:]
 	}
-
-	for ; index < len(str); index++ {
-		// 验证字符是否为数字
-		if !unicode.IsDigit(rune(str[index])) {
+	var value uint64
+	i := 0
+	for i < len(str) {
+		c := str[i]
+		var digit byte
+		switch {
+		case c >= '0' && c <= '9':
+			digit = c - '0'
+		case c >= 'a' && c <= 'f':
+			digit = c - 'a' + 10
+		case c >= 'A' && c <= 'F':
+			digit = c - 'A' + 10
+		default:
+			digit = 255
+		}
+		if uint64(digit) >= base {
 			break
 		}
-
-		if base == 16 && ((str[index] >= 'a' && str[index] <= 'f') || (str[index] >= 'A' && str[index] <= 'F')) {
-			// 处理十六进制字母
-			if str[index] >= 'a' && str[index] <= 'f' {
-				val = val*base + int64(str[index]-'a'+10)
-			} else {
-				val = val*base + int64(str[index]-'A'+10)
-			}
-			continue
-		}
-		// 将字符转换为数字，并构建整数值
-		val = val*base + int64(str[index]-'0')
+		value = value*base + uint64(digit)
+		i++
 	}
-	str = str[index:]
-
+	str = str[i:]
 	if negative && !ignoreNegative {
-		val = -val
+		return -int64(value), str, nil
 	}
-	return val, str, nil
+	return int64(value), str, nil
 }
 
-// pickDuration 解析字符串并填充到 protobuf 的 Duration 结构
+func pickBool(input string) bool {
+	if input == "" {
+		return false
+	}
+	value := strings.ToLower(input)
+	for _, negative := range []string{"0", "false", "no", "disable", "disabled"} {
+		if strings.HasPrefix(negative, value) {
+			return false
+		}
+	}
+	return true
+}
+
 func pickDuration(value string) (*durationpb.Duration, error) {
 	orginValue := value
 	// 去除空格
@@ -305,28 +313,27 @@ func pickDuration(value string) (*durationpb.Duration, error) {
 
 	duration := durationpb.Duration{}
 
-	switch {
-	case unit == "" && tmVal == 0:
-		duration.Seconds = 0
-	case unit == "s" || unit == "sec" || unit == "second" || unit == "seconds":
+	switch unit {
+	case "":
 		duration.Seconds = tmVal
-	case unit == "ms" || unit == "millisecond" || unit == "milliseconds":
+	case "s", "sec", "second", "seconds":
+		duration.Seconds = tmVal
+	case "ms", "millisecond", "milliseconds":
 		duration.Seconds = tmVal / 1000
 		duration.Nanos = int32((tmVal % 1000) * 1000000)
-	case unit == "us" || unit == "microsecond" || unit == "microseconds":
+	case "us", "microsecond", "microseconds":
 		duration.Seconds = tmVal / 1000000
 		duration.Nanos = int32((tmVal % 1000000) * 1000)
-	case unit == "ns" || unit == "nanosecond" || unit == "nanoseconds":
+	case "ns", "nanosecond", "nanoseconds":
 		duration.Seconds = tmVal / 1000000000
 		duration.Nanos = int32(tmVal % 1000000000)
-	case unit == "m" || unit == "minute" || unit == "minutes":
+	case "m", "minute", "minutes":
 		duration.Seconds = tmVal * 60
-	case unit == "h" || unit == "hour" || unit == "hours":
+	case "h", "hour", "hours":
 		duration.Seconds = tmVal * 3600
-		duration.Nanos = int32(tmVal % 1000000000)
-	case unit == "d" || unit == "day" || unit == "days":
+	case "d", "day", "days":
 		duration.Seconds = tmVal * 3600 * 24
-	case unit == "w" || unit == "week" || unit == "weeks":
+	case "w", "week", "weeks":
 		duration.Seconds = tmVal * 3600 * 24 * 7
 	default:
 		return nil, fmt.Errorf("pickDuration unsupported orginValue: %s", orginValue)
@@ -353,24 +360,18 @@ func pickSize(value string) (uint64, error) {
 	// 解析单位
 	unit := strings.ToLower(value)
 
-	var val uint64
-
-	switch {
-	case unit == "b" || unit == "":
-		val = uint64(baseVal)
-	case unit == "kb":
-		val = uint64(baseVal) * 1024
-	case unit == "mb":
-		val = uint64(baseVal) * 1024 * 1024
-	case unit == "gb":
-		val = uint64(baseVal) * 1024 * 1024 * 1024
-	case unit == "pb":
-		val = uint64(baseVal) * 1024 * 1024 * 1024 * 1024
-	default:
-		return 0, fmt.Errorf("pickSize unsupported unit: %s", unit)
+	if unit == "" || unit == "b" {
+		return uint64(baseVal), nil
 	}
-
-	return val, nil
+	exponent := strings.IndexByte("kmgtp", unit[0]) + 1
+	if exponent == 0 || (len(unit) > 1 && unit[1:] != "b" && unit[1:] != "ib") {
+		return 0, fmt.Errorf("unsupported size unit %q", unit)
+	}
+	shift := uint(10 * exponent)
+	if uint64(baseVal) > math.MaxUint64>>shift {
+		return math.MaxUint64, nil
+	}
+	return uint64(baseVal) << shift, nil
 }
 
 // pickTimestamp 解析时间字符串并填充到 protobuf 的 Timestamp 结构
@@ -666,16 +667,12 @@ func parseStringToYamlData(stringValue string, fd protoreflect.FieldDescriptor, 
 	case protoreflect.MessageKind:
 		return stringValue, nil
 	case protoreflect.BoolKind:
-		v, err := strconv.ParseBool(stringValue)
-		if err == nil {
-			return v, nil
-		}
-		return nil, fmt.Errorf("expected bool, got %s err %s", stringValue, err)
+		return pickBool(stringValue), nil
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind:
 		var v int64
 		var err error
 		if strings.HasPrefix(stringValue, "0x") || strings.HasPrefix(stringValue, "0X") {
-			v, err = strconv.ParseInt(stringValue, 16, 32)
+			v, err = strconv.ParseInt(stringValue[2:], 16, 32)
 		} else if strings.HasPrefix(stringValue, "0o") || strings.HasPrefix(stringValue, "0O") {
 			v, err = strconv.ParseInt(stringValue[2:], 8, 32)
 		} else {
@@ -689,7 +686,7 @@ func parseStringToYamlData(stringValue string, fd protoreflect.FieldDescriptor, 
 		var v int64
 		var err error
 		if strings.HasPrefix(stringValue, "0x") || strings.HasPrefix(stringValue, "0X") {
-			v, err = strconv.ParseInt(stringValue, 16, 64)
+			v, err = strconv.ParseInt(stringValue[2:], 16, 64)
 		} else if strings.HasPrefix(stringValue, "0o") || strings.HasPrefix(stringValue, "0O") {
 			v, err = strconv.ParseInt(stringValue[2:], 8, 64)
 		} else {
@@ -703,7 +700,7 @@ func parseStringToYamlData(stringValue string, fd protoreflect.FieldDescriptor, 
 		var v uint64
 		var err error
 		if strings.HasPrefix(stringValue, "0x") || strings.HasPrefix(stringValue, "0X") {
-			v, err = strconv.ParseUint(stringValue, 16, 32)
+			v, err = strconv.ParseUint(stringValue[2:], 16, 32)
 		} else if strings.HasPrefix(stringValue, "0o") || strings.HasPrefix(stringValue, "0O") {
 			v, err = strconv.ParseUint(stringValue[2:], 8, 32)
 		} else {
@@ -717,7 +714,7 @@ func parseStringToYamlData(stringValue string, fd protoreflect.FieldDescriptor, 
 		var v uint64
 		var err error
 		if strings.HasPrefix(stringValue, "0x") || strings.HasPrefix(stringValue, "0X") {
-			v, err = strconv.ParseUint(stringValue, 16, 64)
+			v, err = strconv.ParseUint(stringValue[2:], 16, 64)
 		} else if strings.HasPrefix(stringValue, "0o") || strings.HasPrefix(stringValue, "0O") {
 			v, err = strconv.ParseUint(stringValue[2:], 8, 64)
 		} else {
@@ -868,7 +865,6 @@ func checkMinMax(yamlData interface{}, minData interface{}, maxData interface{})
 	}
 
 	if yamlData == nil {
-		yamlData = maxData
 		returnNative = maxDataNative
 	} else if maxData != nil {
 		// 对比
@@ -907,12 +903,7 @@ func convertField(inputData interface{}, minData interface{}, maxData interface{
 		}
 
 		if v, ok := inputData.(string); ok {
-			bv, err := strconv.ParseBool(v)
-			if err != nil {
-				return protoreflect.Value{}, fmt.Errorf("expected bool, got string %s", v)
-			}
-
-			return protoreflect.ValueOfBool(bv), nil
+			return protoreflect.ValueOfBool(pickBool(v)), nil
 		}
 
 		v, err := convertToInt64(inputData)
@@ -1655,10 +1646,10 @@ func LoadConfigFromOriginData(originData interface{}, prefixPath string, configP
 			// 数组下标
 			parentArray, ok := parent.([]interface{})
 			if !ok {
-				err = fmt.Errorf("LoadConfigFromOriginData expected array at %s, got %T", strings.Join(pathParts[0:i+1], "."), reflect.TypeOf(parent).Elem().Name())
+				err = fmt.Errorf("LoadConfigFromOriginData expected array at %s, got %T", strings.Join(pathParts[0:i+1], "."), parent)
 				break
 			}
-			if len(parentArray) <= arrayIndex {
+			if arrayIndex < 0 || len(parentArray) <= arrayIndex {
 				err = fmt.Errorf("LoadConfigFromOriginData array index out of range at %s, got %d >= %d", strings.Join(pathParts[0:i+1], "."), arrayIndex, len(parentArray))
 				break
 			}
@@ -1667,13 +1658,12 @@ func LoadConfigFromOriginData(originData interface{}, prefixPath string, configP
 			// 字符串key
 			parentMap, ok := parent.(map[string]interface{})
 			if !ok {
-				err = fmt.Errorf("LoadConfigFromOriginData expected map at %s, got %T", strings.Join(pathParts[0:i+1], "."), reflect.TypeOf(parent).Elem().Name())
+				err = fmt.Errorf("LoadConfigFromOriginData expected map at %s, got %T", strings.Join(pathParts[0:i+1], "."), parent)
 				break
 			}
 			parent, ok = parentMap[trimPart]
 			if !ok {
-				err = fmt.Errorf("LoadConfigFromOriginData key not found at %s", strings.Join(pathParts[0:i+1], "."))
-				break
+				return LoadDefaultConfigMessageFields(configPb, logger, dumpExistedSet, existedSetPrefix)
 			}
 		}
 	}
@@ -1690,7 +1680,7 @@ func LoadConfigFromOriginData(originData interface{}, prefixPath string, configP
 
 	atappData, ok := parent.(map[string]interface{})
 	if !ok {
-		err = fmt.Errorf("LoadConfigFromOriginData expected map at %s, got %T", strings.Join(pathParts, "."), reflect.TypeOf(parent).Elem().Name())
+		err = fmt.Errorf("LoadConfigFromOriginData expected map at %s, got %T", strings.Join(pathParts, "."), parent)
 		return
 	}
 
@@ -1699,15 +1689,12 @@ func LoadConfigFromOriginData(originData interface{}, prefixPath string, configP
 }
 
 func LoadConfigOriginYaml(configPath string) (yamlData map[string]interface{}, err error) {
-	var data []byte
-	data, err = os.ReadFile(configPath)
+	file, err := os.Open(configPath)
 	if err != nil {
-		return
+		return nil, err
 	}
-
-	yamlData = make(map[string]interface{})
-	err = yaml.Unmarshal(data, yamlData)
-	return
+	defer func() { _ = file.Close() }()
+	return decodeYAML(file)
 }
 
 func LoadConfigFromYaml(configPath string, prefixPath string, configPb proto.Message, logger *log.Logger,
@@ -2061,7 +2048,7 @@ func dumpDefaultConfigMessageField(configPb proto.Message, fd protoreflect.Field
 		// parseField
 		configPb.ProtoReflect().Mutable(fd).Map().Range(func(mk protoreflect.MapKey, v protoreflect.Value) bool {
 			var foundIndex int
-			var exists bool = false
+			var exists bool
 			mapIndexKey := makeExistedMapKeyIndexKey(existedSetPrefix, fd, mk)
 			if dumpExistedSet != nil {
 				foundIndex, exists = dumpExistedSet.MutableMapKeyIndex()[mapIndexKey]
@@ -2073,7 +2060,7 @@ func dumpDefaultConfigMessageField(configPb proto.Message, fd protoreflect.Field
 				dumpExistedSet.MutableMapKeyIndex()[mapIndexKey] = foundIndex
 			}
 
-			LoadDefaultConfigMessageFields(v.Message().Interface(), logger, dumpExistedSet,
+			fillDefaultConfigMessageFields(v.Message().Interface(), logger, dumpExistedSet,
 				fmt.Sprintf("%s%s.%d.value.", existedSetPrefix, fd.Name(), foundIndex))
 			return true
 		})
@@ -2089,7 +2076,7 @@ func dumpDefaultConfigMessageField(configPb proto.Message, fd protoreflect.Field
 
 		list := configPb.ProtoReflect().Get(fd).List()
 		for i := 0; i < list.Len(); i++ {
-			LoadDefaultConfigMessageFields(list.Get(i).Message().Interface(), logger, dumpExistedSet,
+			fillDefaultConfigMessageFields(list.Get(i).Message().Interface(), logger, dumpExistedSet,
 				fmt.Sprintf("%s%s.%d.", existedSetPrefix, fd.Name(), i))
 		}
 		return
@@ -2110,11 +2097,11 @@ func dumpDefaultConfigMessageField(configPb proto.Message, fd protoreflect.Field
 
 	// 普通Message默认值填充
 	subMsg := configPb.ProtoReflect().Mutable(fd).Message()
-	if subMsg == nil || !subMsg.IsValid() {
+	if !subMsg.IsValid() {
 		return
 	}
 
-	LoadDefaultConfigMessageFields(subMsg.Interface(), logger, dumpExistedSet,
+	fillDefaultConfigMessageFields(subMsg.Interface(), logger, dumpExistedSet,
 		fmt.Sprintf("%s%s.", existedSetPrefix, fd.Name()))
 }
 
@@ -2129,6 +2116,11 @@ func LoadDefaultConfigMessageFields(configPb proto.Message, logger *log.Logger,
 		dumpExistedSet = libatapp_types.CreateConfigExistedIndex()
 	}
 
+	fillDefaultConfigMessageFields(configPb, logger, dumpExistedSet, existedSetPrefix)
+	return nil
+}
+
+func fillDefaultConfigMessageFields(configPb proto.Message, logger *log.Logger, dumpExistedSet *ConfigExistedIndex, existedSetPrefix string) {
 	fields := configPb.ProtoReflect().Descriptor().Fields()
 	fieldSize := fields.Len()
 	for i := 0; i < fieldSize; i++ {
@@ -2136,7 +2128,6 @@ func LoadDefaultConfigMessageFields(configPb proto.Message, logger *log.Logger,
 		dumpDefaultConfigMessageField(configPb, fd, logger, dumpExistedSet, existedSetPrefix)
 	}
 
-	return nil
 }
 
 // dumpEnvironemntIntoLogCategory 从环境变量加载 category 配置

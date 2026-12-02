@@ -1,0 +1,522 @@
+package etcdcli
+
+import (
+	"cmp"
+	"encoding/binary"
+	types "github.com/atframework/libatapp-go/types"
+	"math/rand/v2"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+
+	pb "github.com/atframework/libatapp-go/protocol/atframe"
+	"google.golang.org/protobuf/proto"
+)
+
+type EtcdDataVersion struct{ CreateRevision, ModifyRevision, Version int64 }
+
+func (v *EtcdDataVersion) Update(next EtcdDataVersion, upgrade bool) {
+	if !upgrade {
+		*v = next
+		return
+	}
+	if next.CreateRevision > v.CreateRevision {
+		v.CreateRevision = next.CreateRevision
+		v.Version = next.Version
+	}
+	if next.ModifyRevision > v.ModifyRevision {
+		v.ModifyRevision = next.ModifyRevision
+		v.Version = next.Version
+	}
+	v.Version = max(v.Version, next.Version)
+}
+
+type EtcdDiscoveryNode struct {
+	mu        sync.RWMutex
+	info      *pb.AtappDiscovery
+	version   EtcdDataVersion
+	contextID uint64
+	nameHash  [2]uint64
+	ingress   int
+	types.PrivateData
+	onDestroy func(*EtcdDiscoveryNode)
+	allocated bool
+}
+
+// NewEtcdDiscoveryNode creates a node whose destruction hook also runs on garbage collection.
+func NewEtcdDiscoveryNode() *EtcdDiscoveryNode { return &EtcdDiscoveryNode{allocated: true} }
+
+func (n *EtcdDiscoveryNode) SetOnDestroy(fn func(*EtcdDiscoveryNode)) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.allocated {
+		if n.onDestroy == nil && fn != nil {
+			runtime.SetFinalizer(n, (*EtcdDiscoveryNode).Close)
+		}
+		if n.onDestroy != nil && fn == nil {
+			runtime.SetFinalizer(n, nil)
+		}
+	}
+	n.onDestroy = fn
+}
+func (n *EtcdDiscoveryNode) GetOnDestroy() func(*EtcdDiscoveryNode) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.onDestroy
+}
+func (n *EtcdDiscoveryNode) ResetOnDestroy() { n.SetOnDestroy(nil) }
+
+// Close invokes the current hook once. Call it when deterministic release is required.
+func (n *EtcdDiscoveryNode) Close() {
+	n.mu.Lock()
+	fn := n.onDestroy
+	if fn != nil && n.allocated {
+		runtime.SetFinalizer(n, nil)
+	}
+	n.onDestroy = nil
+	n.mu.Unlock()
+	if fn != nil {
+		fn(n)
+	}
+}
+
+func (n *EtcdDiscoveryNode) CopyFrom(info *pb.AtappDiscovery, version EtcdDataVersion, contextID uint64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.info = info.Clone()
+	n.nameHash = hash([]byte(n.info.Name), HashSeed)
+	n.version = version
+	n.contextID = contextID
+}
+func (n *EtcdDiscoveryNode) GetDiscoveryInfo() *pb.AtappDiscovery {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.info.Clone()
+}
+func (n *EtcdDiscoveryNode) GetVersion() EtcdDataVersion {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.version
+}
+func (n *EtcdDiscoveryNode) UpdateVersion(v EtcdDataVersion, upgrade bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.version.Update(v, upgrade)
+}
+func (n *EtcdDiscoveryNode) GetContextAddr() uint64 {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.contextID
+}
+func (n *EtcdDiscoveryNode) GetIngressSize() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if len(n.info.GetGateways()) > 0 {
+		return len(n.info.Gateways)
+	}
+	return len(n.info.GetListen())
+}
+func (n *EtcdDiscoveryNode) ResetIngressIndex() { n.mu.Lock(); n.ingress = 0; n.mu.Unlock() }
+func (n *EtcdDiscoveryNode) NextIngressGateway() *pb.AtappGateway {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if gateways := n.info.GetGateways(); len(gateways) > 0 {
+		n.ingress %= len(gateways)
+		g := gateways[n.ingress]
+		n.ingress++
+		return g.Clone()
+	}
+	g := &pb.AtappGateway{}
+	if listen := n.info.GetListen(); len(listen) > 0 {
+		n.ingress %= len(listen)
+		g.Address = listen[n.ingress]
+		n.ingress++
+		g.MatchScope = n.info.Metadata.GetScope()
+		if ns := n.info.Metadata.GetNamespaceName(); ns != "" {
+			g.MatchNamespaces = []string{ns}
+		}
+	}
+	return g
+}
+
+func MatchMetadata(rule, m *pb.AtappMetadata) bool {
+	if rule == nil {
+		return true
+	}
+	if rule.ApiVersion != "" && rule.ApiVersion != m.GetApiVersion() ||
+		rule.Kind != "" && rule.Kind != m.GetKind() || rule.Group != "" && rule.Group != m.GetGroup() ||
+		rule.Scope != "" && rule.Scope != m.GetScope() || rule.Name != "" && rule.Name != m.GetName() ||
+		rule.NamespaceName != "" && rule.NamespaceName != m.GetNamespaceName() {
+		return false
+	}
+	for k, v := range rule.Labels {
+		if v != "" && m.GetLabels()[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+type SearchMode uint8
+
+const (
+	SearchAll SearchMode = iota
+	SearchCompact
+	SearchUniqueNode
+	SearchCompactUniqueNode
+	SearchNextNode
+	SearchNextCompact
+	SearchNextUniqueNode
+	SearchNextCompactUniqueNode
+)
+
+type NodeHash struct {
+	Node     *EtcdDiscoveryNode
+	HashCode [2]uint64
+}
+type discoveryEntry struct {
+	node     *EtcdDiscoveryNode
+	info     *pb.AtappDiscovery
+	nameHash [2]uint64
+}
+type discoveryIndex struct {
+	rule          *pb.AtappMetadata
+	nodes         []discoveryEntry
+	ring, compact []NodeHash
+	cursor        int
+}
+type EtcdDiscoverySet struct {
+	mu      sync.RWMutex
+	ids     map[uint64]*EtcdDiscoveryNode
+	names   map[string]*EtcdDiscoveryNode
+	entries map[*EtcdDiscoveryNode]discoveryEntry
+	indexes map[string]*discoveryIndex
+}
+
+func hash(data []byte, seed uint32) [2]uint64 {
+	a, b := MurmurHash3X64_128(data, seed)
+	return [2]uint64{a, b}
+}
+func hashCompare(a, b [2]uint64) int {
+	if c := cmp.Compare(a[0], b[0]); c != 0 {
+		return c
+	}
+	return cmp.Compare(a[1], b[1])
+}
+func (s *EtcdDiscoverySet) GetNodeByID(id uint64) *EtcdDiscoveryNode {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ids[id]
+}
+func (s *EtcdDiscoverySet) GetNodeByName(name string) *EtcdDiscoveryNode {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.names[name]
+}
+func (s *EtcdDiscoverySet) Empty() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.entries) == 0
+}
+func (s *EtcdDiscoverySet) MetadataIndexSize() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := len(s.indexes)
+	if s.indexes[""] != nil {
+		n--
+	}
+	return n
+}
+func (s *EtcdDiscoverySet) invalidate(info *pb.AtappDiscovery) {
+	for k, idx := range s.indexes {
+		if MatchMetadata(idx.rule, info.GetMetadata()) {
+			delete(s.indexes, k)
+		}
+	}
+}
+func (s *EtcdDiscoverySet) remove(n *EtcdDiscoveryNode) {
+	entry, ok := s.entries[n]
+	if !ok {
+		return
+	}
+	delete(s.entries, n)
+	delete(s.names, entry.info.Name)
+	delete(s.ids, entry.info.Id)
+	s.invalidate(entry.info)
+}
+func (s *EtcdDiscoverySet) RemoveNode(n *EtcdDiscoveryNode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.remove(n)
+}
+func (s *EtcdDiscoverySet) RemoveNodeByID(id uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.remove(s.ids[id])
+}
+func (s *EtcdDiscoverySet) RemoveNodeByName(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.remove(s.names[name])
+}
+func (s *EtcdDiscoverySet) AddNode(n *EtcdDiscoveryNode) {
+	if n == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n.mu.RLock()
+	info, nameHash := n.info, n.nameHash
+	n.mu.RUnlock()
+	if info == nil {
+		return
+	}
+	if s.entries == nil {
+		s.entries = make(map[*EtcdDiscoveryNode]discoveryEntry)
+		s.ids = make(map[uint64]*EtcdDiscoveryNode)
+		s.names = make(map[string]*EtcdDiscoveryNode)
+	}
+	s.remove(n)
+	s.remove(s.ids[info.Id])
+	s.remove(s.names[info.Name])
+	if info.Id == 0 && info.Name == "" {
+		return
+	}
+	if info.Id != 0 {
+		s.ids[info.Id] = n
+	}
+	if info.Name != "" {
+		s.names[info.Name] = n
+	}
+	s.entries[n] = discoveryEntry{n, info, nameHash}
+	s.invalidate(info)
+}
+func entryCompare(a, b discoveryEntry) int {
+	if c := cmp.Compare(a.info.Runtime.GetStatefulPodIndex(), b.info.Runtime.GetStatefulPodIndex()); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.info.Id, b.info.Id); c != 0 {
+		return c
+	}
+	if c := hashCompare(a.nameHash, b.nameHash); c != 0 {
+		return c
+	}
+	return strings.Compare(a.info.Name, b.info.Name)
+}
+func (s *EtcdDiscoverySet) index(rule *pb.AtappMetadata) *discoveryIndex {
+	data, _ := proto.MarshalOptions{Deterministic: true}.Marshal(rule)
+	key := string(data)
+	if idx := s.indexes[key]; idx != nil {
+		return idx
+	}
+	idx := &discoveryIndex{rule: rule.Clone()}
+	for _, e := range s.entries {
+		if MatchMetadata(rule, e.info.Metadata) {
+			idx.nodes = append(idx.nodes, e)
+		}
+	}
+	slices.SortFunc(idx.nodes, entryCompare)
+	if s.indexes == nil {
+		s.indexes = make(map[string]*discoveryIndex)
+	}
+	if len(idx.nodes) > 0 || key == "" {
+		s.indexes[key] = idx
+	}
+	return idx
+}
+func (s *EtcdDiscoverySet) GetSortedNodes(rule *pb.AtappMetadata) []*EtcdDiscoveryNode {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nodes := s.index(rule).nodes
+	out := make([]*EtcdDiscoveryNode, len(nodes))
+	for i, e := range nodes {
+		out[i] = e.node
+	}
+	return out
+}
+func (s *EtcdDiscoverySet) GetNodeByRoundRobin(rule *pb.AtappMetadata) *EtcdDiscoveryNode {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.index(rule)
+	if len(idx.nodes) == 0 {
+		return nil
+	}
+	n := idx.nodes[idx.cursor].node
+	idx.cursor = (idx.cursor + 1) % len(idx.nodes)
+	return n
+}
+func (s *EtcdDiscoverySet) GetNodeByRandom(rule *pb.AtappMetadata) *EtcdDiscoveryNode {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nodes := s.index(rule).nodes
+	if len(nodes) == 0 {
+		return nil
+	}
+	return nodes[rand.IntN(len(nodes))].node
+}
+func idBytes(id uint64) []byte { return binary.LittleEndian.AppendUint64(nil, id) }
+func (idx *discoveryIndex) buildRing() {
+	if idx.ring != nil {
+		return
+	}
+	idx.ring = make([]NodeHash, 0, len(idx.nodes)*80)
+	for _, e := range idx.nodes {
+		key := []byte(e.info.Name)
+		if len(key) == 0 {
+			key = idBytes(e.info.Id)
+		}
+		for seed := uint32(0); seed < 80; seed++ {
+			idx.ring = append(idx.ring, NodeHash{e.node, hash(key, seed)})
+		}
+	}
+	// Equal points retain the node ordering used by the C++ comparator.
+	slices.SortStableFunc(idx.ring, func(a, b NodeHash) int { return hashCompare(a.HashCode, b.HashCode) })
+	for i, p := range idx.ring {
+		if i+1 < len(idx.ring) && idx.ring[i+1].Node == p.Node {
+			continue
+		}
+		if i+1 == len(idx.ring) && len(idx.compact) > 0 && idx.compact[0].Node == p.Node {
+			continue
+		}
+		idx.compact = append(idx.compact, p)
+	}
+}
+func (s *EtcdDiscoverySet) LowerBoundNodeHashByConsistentHash(out []NodeHash, key NodeHash, rule *pb.AtappMetadata, mode SearchMode) int {
+	if len(out) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.index(rule)
+	idx.buildRing()
+	ring := idx.ring
+	if mode&SearchCompact != 0 {
+		ring = idx.compact
+	}
+	start := sort.Search(len(ring), func(i int) bool { return hashCompare(ring[i].HashCode, key.HashCode) >= 0 })
+	var seen map[*EtcdDiscoveryNode]bool
+	if mode&SearchUniqueNode != 0 {
+		seen = make(map[*EtcdDiscoveryNode]bool)
+	}
+	count := 0
+	for i := 0; i < len(ring) && count < len(out); i++ {
+		p := ring[(start+i)%len(ring)]
+		if mode&SearchNextNode != 0 && (seen != nil || key.HashCode == p.HashCode) && sameNode(key.Node, p.Node) {
+			continue
+		}
+		if seen != nil {
+			if seen[p.Node] {
+				continue
+			}
+			seen[p.Node] = true
+		}
+		out[count] = p
+		count++
+	}
+	return count
+}
+func sameNode(a, b *EtcdDiscoveryNode) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	a.mu.RLock()
+	ai := a.info
+	a.mu.RUnlock()
+	b.mu.RLock()
+	bi := b.info
+	b.mu.RUnlock()
+	if ai.GetId() != 0 && bi.GetId() != 0 {
+		return ai.Id == bi.Id
+	}
+	return ai.GetName() == bi.GetName()
+}
+func (s *EtcdDiscoverySet) GetNodeHashByConsistentHash(key []byte, rule *pb.AtappMetadata) NodeHash {
+	point := NodeHash{HashCode: hash(key, HashSeed)}
+	var out [1]NodeHash
+	if s.LowerBoundNodeHashByConsistentHash(out[:], point, rule, SearchAll) == 0 {
+		return point
+	}
+	return out[0]
+}
+func (s *EtcdDiscoverySet) GetNodeByConsistentHash(key []byte, rule *pb.AtappMetadata) *EtcdDiscoveryNode {
+	return s.GetNodeHashByConsistentHash(key, rule).Node
+}
+func (s *EtcdDiscoverySet) GetNodeByConsistentHashUint64(key uint64, rule *pb.AtappMetadata) *EtcdDiscoveryNode {
+	return s.GetNodeByConsistentHash(idBytes(key), rule)
+}
+func (s *EtcdDiscoverySet) GetNodeByConsistentHashInt64(key int64, rule *pb.AtappMetadata) *EtcdDiscoveryNode {
+	return s.GetNodeByConsistentHashUint64(uint64(key), rule)
+}
+func (s *EtcdDiscoverySet) GetNodeByConsistentHashString(key string, rule *pb.AtappMetadata) *EtcdDiscoveryNode {
+	return s.GetNodeByConsistentHash([]byte(key), rule)
+}
+
+func (n *EtcdDiscoveryNode) GetNameHash() [2]uint64 {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.nameHash
+}
+func (n *EtcdDiscoveryNode) CopyTo(out *pb.AtappDiscovery) {
+	if out == nil {
+		return
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	out.Reset()
+	if n.info != nil {
+		proto.Merge(out, n.info)
+	}
+}
+func (n *EtcdDiscoveryNode) CopyKeyTo(out *pb.AtappDiscovery) {
+	if out == nil {
+		return
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	p := n.info
+	out.Id = p.GetId()
+	out.Name = p.GetName()
+	out.Identity = p.GetIdentity()
+	out.HashCode = p.GetHashCode()
+	out.TypeName = p.GetTypeName()
+	out.TypeId = p.GetTypeId()
+	out.Pid = p.GetPid()
+	out.Hostname = p.GetHostname()
+}
+
+// The returned position indexes GetSortedNodes with the same metadata.
+func (s *EtcdDiscoverySet) LowerBoundSortedNodes(id uint64, name string, rule *pb.AtappMetadata) int {
+	return s.bound(id, name, rule, false)
+}
+func (s *EtcdDiscoverySet) UpperBoundSortedNodes(id uint64, name string, rule *pb.AtappMetadata) int {
+	return s.bound(id, name, rule, true)
+}
+func (s *EtcdDiscoverySet) bound(id uint64, name string, rule *pb.AtappMetadata, upper bool) int {
+	h := hash([]byte(name), HashSeed)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nodes := s.index(rule).nodes
+	return sort.Search(len(nodes), func(i int) bool {
+		e := nodes[i]
+		if e.info.Id != id {
+			return e.info.Id > id
+		}
+		if name == "" {
+			return true
+		}
+		c := hashCompare(e.nameHash, h)
+		if c != 0 {
+			return c > 0
+		}
+		prefix := e.info.Name[:min(len(name), len(e.info.Name))]
+		if upper {
+			return prefix > name
+		}
+		return prefix >= name
+	})
+}

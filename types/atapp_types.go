@@ -36,6 +36,7 @@ const (
 	AppFlagInCallback
 	AppFlagInTick
 	AppFlagDestroying
+	AppFlagDisableAtbusFallback
 )
 
 // App 配置
@@ -63,12 +64,14 @@ type AppConfig struct {
 
 // 消息类型
 type Message struct {
-	Type       int32
-	Sequence   uint64
-	Data       []byte
-	Metadata   map[string]string
-	SourceId   uint64
-	SourceName string
+	ProtocolMetadata *atframe_protocol.AtappMetadata
+	DirectSourceID   uint64
+	Type             int32
+	Sequence         uint64
+	Data             []byte
+	Metadata         map[string]string
+	SourceId         uint64
+	SourceName       string
 }
 
 // 事件处理函数类型

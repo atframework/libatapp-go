@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"github.com/stretchr/testify/require"
 	"os"
 	"strings"
 	"testing"
@@ -85,15 +86,15 @@ func (m *ExampleModule) Tick(parent context.Context) bool {
 	return false
 }
 
-// loadEnvFile 从文件加载环境变量，返回已设置的环境变量key列表以便清理
-func loadEnvFile(filePath string) ([]string, error) {
+// loadEnvFile 从文件加载环境变量
+func loadEnvFile(t *testing.T, filePath string) error {
+	t.Helper()
 	file, err := os.Open(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open env file: %w", err)
+		return fmt.Errorf("failed to open env file: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
-	var keys []string
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -113,24 +114,14 @@ func loadEnvFile(filePath string) ([]string, error) {
 		// 保留 value 的尾部空格，只截断左边的空格
 		value := strings.TrimLeft(parts[1], " \t")
 
-		if err := os.Setenv(key, value); err != nil {
-			return keys, fmt.Errorf("failed to set env %s: %w", key, err)
-		}
-		keys = append(keys, key)
+		t.Setenv(key, value)
 	}
 
 	if err := scanner.Err(); err != nil {
-		return keys, fmt.Errorf("error reading env file: %w", err)
+		return fmt.Errorf("error reading env file: %w", err)
 	}
 
-	return keys, nil
-}
-
-// clearEnvVars 清理指定的环境变量
-func clearEnvVars(keys []string) {
-	for _, key := range keys {
-		os.Unsetenv(key)
-	}
+	return nil
 }
 
 // verifyRootFields 验证根级别字段
@@ -390,7 +381,7 @@ func loadExistedKeyFile(filePath string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open env file: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	var keys []string
 	scanner := bufio.NewScanner(file)
@@ -447,8 +438,7 @@ func verifyEtcdLogConfigExistedIndex(t *testing.T, existedEtcdKeys *ConfigExiste
 // TestConfigManagementFromYaml 测试从 YAML 文件加载配置
 func TestConfigManagementFromYaml(t *testing.T) {
 	// Set env vars needed by expression gateways in YAML
-	os.Setenv("EXPR_LOADER_COND_SET", "active-value")
-	defer os.Unsetenv("EXPR_LOADER_COND_SET")
+	t.Setenv("EXPR_LOADER_COND_SET", "active-value")
 
 	app := CreateAppInstance().(*AppInstance)
 	config := app.GetConfig()
@@ -486,8 +476,8 @@ func TestConfigManagementFromYaml(t *testing.T) {
 	existedLogKeys := libatapp_types.CreateConfigExistedIndex()
 	etcdCfg := &atframe_protocol.AtappEtcd{}
 	logsCfg := &atframe_protocol.AtappLog{}
-	app.LoadConfigByPath(etcdCfg, "atapp.etcd", "ATAPP_ETCD", existedEtcdKeys, "")
-	app.LoadLogConfigByPath(logsCfg, "atapp.log", "ATAPP_LOG", existedLogKeys, "")
+	require.NoError(t, app.LoadConfigByPath(etcdCfg, "atapp.etcd", "ATAPP_ETCD", existedEtcdKeys, ""))
+	require.NoError(t, app.LoadLogConfigByPath(logsCfg, "atapp.log", "ATAPP_LOG", existedLogKeys, ""))
 	verifyEtcdLogConfigExistedIndex(t, existedEtcdKeys, existedLogKeys)
 	verifyEtcdConfig(t, etcdCfg)
 	verifyLogConfig(t, logsCfg)
@@ -565,12 +555,10 @@ func runConfigVerificationForEnv(t *testing.T, cfg *atframe_protocol.AtappConfig
 func TestConfigManagementFromEnvironment(t *testing.T) {
 	// 加载环境变量文件
 	existedAppKeys := libatapp_types.CreateConfigExistedIndex()
-	envKeys, err := loadEnvFile("atapp_configure_loader_test.env.txt")
+	err := loadEnvFile(t, "atapp_configure_loader_test.env.txt")
 	if err != nil {
 		t.Fatalf("Failed to load env file: %v", err)
 	}
-	// 测试结束后清理环境变量
-	defer clearEnvVars(envKeys)
 
 	app := CreateAppInstance().(*AppInstance)
 
@@ -602,8 +590,8 @@ func TestConfigManagementFromEnvironment(t *testing.T) {
 	existedLogKeys := libatapp_types.CreateConfigExistedIndex()
 	etcdCfg := &atframe_protocol.AtappEtcd{}
 	logsCfg := &atframe_protocol.AtappLog{}
-	app.LoadConfigByPath(etcdCfg, "atapp.etcd", "ATAPP_ETCD", existedEtcdKeys, "")
-	app.LoadLogConfigByPath(logsCfg, "atapp.log", "ATAPP_LOG", existedLogKeys, "")
+	require.NoError(t, app.LoadConfigByPath(etcdCfg, "atapp.etcd", "ATAPP_ETCD", existedEtcdKeys, ""))
+	require.NoError(t, app.LoadLogConfigByPath(logsCfg, "atapp.log", "ATAPP_LOG", existedLogKeys, ""))
 	verifyEtcdLogConfigExistedIndex(t, existedEtcdKeys, existedLogKeys)
 	verifyEtcdConfig(t, etcdCfg)
 	verifyLogConfig(t, logsCfg)
@@ -618,10 +606,8 @@ func TestExpandExpressionBasicVariable(t *testing.T) {
 	assert := assert.New(t)
 
 	// Arrange: set environment variables
-	os.Setenv("EXPR_BASIC_VAR", "hello")
-	os.Setenv("EXPR_BASIC_VAR2", "world")
-	defer os.Unsetenv("EXPR_BASIC_VAR")
-	defer os.Unsetenv("EXPR_BASIC_VAR2")
+	t.Setenv("EXPR_BASIC_VAR", "hello")
+	t.Setenv("EXPR_BASIC_VAR2", "world")
 
 	// Act & Assert: $VAR form
 	assert.Equal("hello", ExpandExpression("$EXPR_BASIC_VAR"), "$VAR should expand to variable value")
@@ -647,20 +633,15 @@ func TestExpandExpressionBasicVariable(t *testing.T) {
 	assert.Equal("", ExpandExpression(""), "empty string should return empty string")
 
 	// Act & Assert: unbraced $VAR only supports POSIX chars, special chars stop the name
-	os.Setenv("app", "partial")
-	defer os.Unsetenv("app")
+	t.Setenv("app", "partial")
 	assert.Equal("partial.kubernetes.io/name", ExpandExpression("$app.kubernetes.io/name"),
 		"unbraced $VAR stops at dot — only 'app' is the var name")
 
 	// Act & Assert: braced ${VAR} supports k8s label characters (dot, hyphen, slash)
-	os.Setenv("app.kubernetes.io/name", "my-app")
-	os.Setenv("my-label.tier", "frontend")
-	os.Setenv("config/version", "v2.1")
-	os.Setenv("a.b-c/d_e", "complex")
-	defer os.Unsetenv("app.kubernetes.io/name")
-	defer os.Unsetenv("my-label.tier")
-	defer os.Unsetenv("config/version")
-	defer os.Unsetenv("a.b-c/d_e")
+	t.Setenv("app.kubernetes.io/name", "my-app")
+	t.Setenv("my-label.tier", "frontend")
+	t.Setenv("config/version", "v2.1")
+	t.Setenv("a.b-c/d_e", "complex")
 
 	assert.Equal("my-app", ExpandExpression("${app.kubernetes.io/name}"),
 		"${VAR} with k8s label key chars should expand")
@@ -687,8 +668,7 @@ func TestExpandExpressionDefaultValue(t *testing.T) {
 	assert := assert.New(t)
 
 	// Arrange
-	os.Setenv("EXPR_DEFAULT_EXISTING", "real_value")
-	defer os.Unsetenv("EXPR_DEFAULT_EXISTING")
+	t.Setenv("EXPR_DEFAULT_EXISTING", "real_value")
 
 	// Act & Assert: variable exists - use its value
 	assert.Equal("real_value", ExpandExpression("${EXPR_DEFAULT_EXISTING:-fallback}"),
@@ -699,8 +679,7 @@ func TestExpandExpressionDefaultValue(t *testing.T) {
 		"${VAR:-default} should use default when VAR is not set")
 
 	// Act & Assert: variable set but empty - use default
-	os.Setenv("EXPR_DEFAULT_EMPTY", "")
-	defer os.Unsetenv("EXPR_DEFAULT_EMPTY")
+	t.Setenv("EXPR_DEFAULT_EMPTY", "")
 	assert.Equal("fallback", ExpandExpression("${EXPR_DEFAULT_EMPTY:-fallback}"),
 		"${VAR:-default} should use default when VAR is empty")
 
@@ -714,8 +693,7 @@ func TestExpandExpressionConditionalWord(t *testing.T) {
 	assert := assert.New(t)
 
 	// Arrange
-	os.Setenv("EXPR_COND_EXISTING", "some_value")
-	defer os.Unsetenv("EXPR_COND_EXISTING")
+	t.Setenv("EXPR_COND_EXISTING", "some_value")
 
 	// Act & Assert: variable exists - use word
 	assert.Equal("replacement_word", ExpandExpression("${EXPR_COND_EXISTING:+replacement_word}"),
@@ -726,8 +704,7 @@ func TestExpandExpressionConditionalWord(t *testing.T) {
 		"${VAR:+word} should return empty when VAR is not set")
 
 	// Act & Assert: variable set but empty - return empty
-	os.Setenv("EXPR_COND_EMPTY", "")
-	defer os.Unsetenv("EXPR_COND_EMPTY")
+	t.Setenv("EXPR_COND_EMPTY", "")
 	assert.Equal("", ExpandExpression("${EXPR_COND_EMPTY:+replacement_word}"),
 		"${VAR:+word} should return empty when VAR is empty")
 }
@@ -737,8 +714,7 @@ func TestExpandExpressionEscape(t *testing.T) {
 	assert := assert.New(t)
 
 	// Arrange
-	os.Setenv("EXPR_ESCAPE_VAR", "value")
-	defer os.Unsetenv("EXPR_ESCAPE_VAR")
+	t.Setenv("EXPR_ESCAPE_VAR", "value")
 
 	// Act & Assert: escaped dollar sign should produce literal $
 	assert.Equal("$EXPR_ESCAPE_VAR", ExpandExpression("\\$EXPR_ESCAPE_VAR"),
@@ -766,10 +742,8 @@ func TestExpandExpressionNested(t *testing.T) {
 	assert := assert.New(t)
 
 	// Arrange
-	os.Setenv("EXPR_NESTED_INNER", "PART")
-	os.Setenv("EXPR_NESTED_OUTER_PART", "resolved_value")
-	defer os.Unsetenv("EXPR_NESTED_INNER")
-	defer os.Unsetenv("EXPR_NESTED_OUTER_PART")
+	t.Setenv("EXPR_NESTED_INNER", "PART")
+	t.Setenv("EXPR_NESTED_OUTER_PART", "resolved_value")
 
 	// Act & Assert: nested variable name
 	assert.Equal("resolved_value", ExpandExpression("${EXPR_NESTED_OUTER_${EXPR_NESTED_INNER}}"),
@@ -785,14 +759,12 @@ func TestExpandExpressionMultiLevelNested(t *testing.T) {
 	assert := assert.New(t)
 
 	// Scenario 1: outermost variable is set
-	os.Setenv("EXPR_MULTI_OUTER", "outer_value")
-	defer os.Unsetenv("EXPR_MULTI_OUTER")
+	t.Setenv("EXPR_MULTI_OUTER", "outer_value")
 	assert.Equal("outer_value", ExpandExpression("${EXPR_MULTI_OUTER:-${EXPR_MULTI_INNER:-default2}}"),
 		"outermost variable set should use its value")
 
 	// Scenario 2: outer not set, inner is set
-	os.Setenv("EXPR_MULTI_INNER", "inner_value")
-	defer os.Unsetenv("EXPR_MULTI_INNER")
+	t.Setenv("EXPR_MULTI_INNER", "inner_value")
 	assert.Equal("inner_value", ExpandExpression("${EXPR_MULTI_MISSING_OUTER:-${EXPR_MULTI_INNER:-default2}}"),
 		"outer not set, inner set should use inner value")
 
@@ -823,8 +795,6 @@ func TestExpandExpressionEdgeCases(t *testing.T) {
 		"unclosed ${...} should be preserved as literal")
 
 	// Act & Assert: empty variable name
-	os.Setenv("", "empty_name_val")
-	defer os.Unsetenv("")
 	assert.Equal("$", ExpandExpression("$"),
 		"lone $ should be preserved")
 
@@ -833,8 +803,7 @@ func TestExpandExpressionEdgeCases(t *testing.T) {
 		"$$ should be preserved (two lone dollars)")
 
 	// Act & Assert: nested with default that contains braces
-	os.Setenv("EXPR_EDGE_VAR", "found")
-	defer os.Unsetenv("EXPR_EDGE_VAR")
+	t.Setenv("EXPR_EDGE_VAR", "found")
 	assert.Equal("found", ExpandExpression("${EXPR_EDGE_VAR:-default}"),
 		"variable found should use its value")
 }
@@ -962,13 +931,8 @@ func TestExpandExpressionInConfigYaml(t *testing.T) {
 		"EXPR_TEST_REGION":    "us-west-2",
 	}
 	for k, v := range envVars {
-		os.Setenv(k, v)
+		t.Setenv(k, v)
 	}
-	defer func() {
-		for k := range envVars {
-			os.Unsetenv(k)
-		}
-	}()
 
 	app := CreateAppInstance().(*AppInstance)
 
@@ -999,11 +963,10 @@ func TestExpandExpressionInConfigYaml(t *testing.T) {
 // TestExpandExpressionInConfigEnv tests expression expansion when loading config from environment variables.
 func TestExpandExpressionInConfigEnv(t *testing.T) {
 	// Arrange: load env file (expression variables + ATAPP_* config with expressions)
-	envKeys, err := loadEnvFile("atapp_configure_expression_test.env.txt")
+	err := loadEnvFile(t, "atapp_configure_expression_test.env.txt")
 	if err != nil {
 		t.Fatalf("Failed to load env file: %v", err)
 	}
-	defer clearEnvVars(envKeys)
 
 	app := CreateAppInstance().(*AppInstance)
 
@@ -1035,8 +998,8 @@ func TestExpandExpressionInConfigEnv(t *testing.T) {
 	existedLogKeys := libatapp_types.CreateConfigExistedIndex()
 	etcdCfg := &atframe_protocol.AtappEtcd{}
 	logsCfg := &atframe_protocol.AtappLog{}
-	app.LoadConfigByPath(etcdCfg, "atapp.etcd", "ATAPP_ETCD", existedEtcdKeys, "")
-	app.LoadLogConfigByPath(logsCfg, "atapp.log", "ATAPP_LOG", existedLogKeys, "")
+	require.NoError(t, app.LoadConfigByPath(etcdCfg, "atapp.etcd", "ATAPP_ETCD", existedEtcdKeys, ""))
+	require.NoError(t, app.LoadLogConfigByPath(logsCfg, "atapp.log", "ATAPP_LOG", existedLogKeys, ""))
 	verifyEtcdConfig(t, etcdCfg)
 	verifyLogConfig(t, logsCfg)
 }
@@ -1046,10 +1009,8 @@ func TestExpandExpressionCombinedOperators(t *testing.T) {
 	assert := assert.New(t)
 
 	// Arrange
-	os.Setenv("EXPR_COMBO_A", "alpha")
-	os.Setenv("EXPR_COMBO_B", "beta")
-	defer os.Unsetenv("EXPR_COMBO_A")
-	defer os.Unsetenv("EXPR_COMBO_B")
+	t.Setenv("EXPR_COMBO_A", "alpha")
+	t.Setenv("EXPR_COMBO_B", "beta")
 
 	// Act & Assert: multiple expressions in one string
 	assert.Equal("alpha-beta", ExpandExpression("${EXPR_COMBO_A}-${EXPR_COMBO_B}"),
