@@ -2,6 +2,7 @@ package libatapp_types
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	lu "github.com/atframework/atframe-utils-go/lang_utility"
@@ -56,18 +57,48 @@ type AppModuleImpl interface {
 	Disable()
 }
 
+// AppModulePrereload is called after configuration is loaded and before it is applied.
+type AppModulePrereload interface {
+	Prereload(parent context.Context) error
+}
+
+// AppModuleInitFailedStop drives rollback for a module whose Init failed.
+type AppModuleInitFailedStop interface {
+	InitFailedStop() (bool, error)
+}
+
+// AppModuleInitFailedTimeout handles rollback timeout for a module whose Init failed.
+type AppModuleInitFailedTimeout interface {
+	InitFailedTimeout()
+}
+
+// AppModuleInitFailedCleanup releases resources for a module whose Init failed.
+type AppModuleInitFailedCleanup interface {
+	InitFailedCleanup()
+}
+
+// AppModuleSuspendStop allows a module to defer Stop while its condition remains true.
+type AppModuleSuspendStop interface {
+	CheckSuspendStop() bool
+}
+
 type AppModuleBase struct {
 	_       lu.NoCopy
 	owner   AppImpl
 	actived bool
 	enabled bool
+
+	suspendMu       sync.Mutex
+	suspendFn       func() bool
+	suspendDeadline time.Time
+	suspendDuration time.Duration
 }
 
 func CreateAppModuleBase(owner AppImpl) AppModuleBase {
 	return AppModuleBase{
 		owner:   owner,
 		actived: false,
-		enabled: false,
+		enabled: true,
 	}
 }
 
@@ -84,6 +115,10 @@ func (m *AppModuleBase) Setup(_initCtx context.Context) error {
 }
 
 func (m *AppModuleBase) SetupLog(_initCtx context.Context) error {
+	return nil
+}
+
+func (m *AppModuleBase) Prereload(_initCtx context.Context) error {
 	return nil
 }
 
@@ -127,8 +162,62 @@ func (m *AppModuleBase) Enable() {
 
 func (m *AppModuleBase) Disable() {
 	m.enabled = false
+	m.actived = false
+}
+
+func (m *AppModuleBase) GetAppID() uint64 {
+	if m.owner == nil {
+		return 0
+	}
+	return m.owner.GetId()
+}
+
+func (m *AppModuleBase) GetAppTypeID() uint64 {
+	if m.owner == nil {
+		return 0
+	}
+	return m.owner.GetTypeId()
 }
 
 func (m *AppModuleBase) GetSysNow() time.Time {
 	return m.owner.GetSysNow()
+}
+
+// SuspendStop defers the next Stop call while fn returns true or timeout expires.
+func (m *AppModuleBase) SuspendStop(timeout time.Duration, fn func() bool) {
+	m.suspendMu.Lock()
+	m.suspendDuration = timeout
+	m.suspendFn = fn
+	m.suspendDeadline = time.Time{}
+	m.suspendMu.Unlock()
+}
+
+// CheckSuspendStop reports whether the module still needs to defer stopping.
+func (m *AppModuleBase) CheckSuspendStop() bool {
+	m.suspendMu.Lock()
+	if m.suspendFn == nil {
+		m.suspendMu.Unlock()
+		return false
+	}
+	now := m.GetSysNow()
+	if m.suspendDeadline.IsZero() {
+		m.suspendDeadline = now.Add(m.suspendDuration)
+	}
+	if !now.Before(m.suspendDeadline) {
+		m.suspendFn = nil
+		m.suspendDeadline = time.Time{}
+		m.suspendMu.Unlock()
+		return false
+	}
+	fn := m.suspendFn
+	m.suspendMu.Unlock()
+
+	if fn() {
+		return true
+	}
+	m.suspendMu.Lock()
+	m.suspendFn = nil
+	m.suspendDeadline = time.Time{}
+	m.suspendMu.Unlock()
+	return false
 }

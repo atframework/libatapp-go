@@ -2,7 +2,6 @@ package connectors
 
 import (
 	"context"
-	"runtime"
 	"strings"
 	"time"
 
@@ -12,16 +11,38 @@ import (
 )
 
 func commandAddress(listen []string) string {
-	ranks := map[string]int{"shm": 5, "unix": 4, "pipe": 4, "atcp": 3, "ipv6": 3, "ipv4": 2, "dns": 1}
+	ranks := map[string]int{"unix": 4, "pipe": 4, "atcp": 3, "ipv6": 3, "ipv4": 2, "dns": 1}
 	best, addr := 0, ""
 	for _, candidate := range listen {
 		scheme, _, _ := strings.Cut(candidate, ":")
 		rank := ranks[strings.ToLower(scheme)]
-		if rank > best && (runtime.GOOS != "windows" || rank != 5 || best == 0) {
+		if rank > best {
 			best, addr = rank, candidate
 		}
 	}
 	return addr
+}
+
+type commandReply struct {
+	sequence uint64
+	data     [][]byte
+}
+
+func newCommandResponseHandler(target bt.BusIdType, opts *bt.NodeSendDataOptions, sent *bool, replies chan<- commandReply) bt.NodeOnCustomCommandResponseFunc {
+	return func(_ bt.Node, _ bt.Endpoint, _ bt.Connection, from bt.BusIdType, data [][]byte, sequence uint64) bt.ErrorType {
+		if !*sent || from != target || sequence != opts.GetSequence() {
+			return 0
+		}
+		out := make([][]byte, len(data))
+		for i, part := range data {
+			out[i] = append([]byte(nil), part...)
+		}
+		select {
+		case replies <- commandReply{sequence, out}:
+		default:
+		}
+		return 0
+	}
 }
 
 // RunCommand drives a temporary node with id zero until it receives the matching reply.
@@ -37,37 +58,15 @@ func RunCommand(ctx context.Context, id uint64, conf *pb.AtappConfigure, args []
 		return nil, Code(rc)
 	}
 	defer n.Reset()
-	type reply struct {
-		sequence uint64
-		data     [][]byte
-	}
-	replies := make(chan reply, 1)
-	n.SetEventHandleOnCustomCommandResponse(func(_ bt.Node, _ bt.Endpoint, _ bt.Connection, _ bt.BusIdType, data [][]byte, seq uint64) bt.ErrorType {
-		out := make([][]byte, len(data))
-		for i, part := range data {
-			out[i] = append([]byte(nil), part...)
-		}
-		select {
-		case replies <- reply{seq, out}:
-		default:
-		}
-		return 0
-	})
+	replies := make(chan commandReply, 1)
+	target := bt.BusIdType(id)
+	var opts bt.NodeSendDataOptions
+	sent := false
+	n.SetEventHandleOnCustomCommandResponse(newCommandResponseHandler(target, &opts, &sent, replies))
 	if rc = n.Start(); rc != 0 {
 		return nil, Code(rc)
 	}
-	target := bt.BusIdType(id)
-	if strings.HasPrefix(strings.ToLower(addr), "shm:") {
-		ep := n.CreateEndpoint(target, n.GetHostname(), n.GetPid())
-		if ep == nil {
-			return nil, NoConnection
-		}
-		if rc = n.AddEndpoint(ep); rc == 0 {
-			rc = n.ConnectWithEndpoint(addr, ep)
-		}
-	} else {
-		rc = n.Connect(addr)
-	}
+	rc = n.Connect(addr)
 	if rc != 0 {
 		return nil, Code(rc)
 	}
@@ -77,8 +76,6 @@ func RunCommand(ctx context.Context, id uint64, conf *pb.AtappConfigure, args []
 	}
 	ticker := time.NewTicker(4 * time.Millisecond)
 	defer ticker.Stop()
-	var opts bt.NodeSendDataOptions
-	sent := false
 	for {
 		select {
 		case <-ctx.Done():

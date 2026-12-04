@@ -207,15 +207,22 @@ func (m *ServiceDiscoveryModule) startContext(parent context.Context, c *Cluster
 	if err != nil {
 		return err
 	}
-	c.started = true
+	fail := func(dir, kind string) error {
+		m.resetActors(c)
+		return fmt.Errorf("create etcd %s for %s failed", kind, dir)
+	}
 	prefix := c.GetConfigurePath()
+	keepalive := c.config.GetKeepalive().GetEnabled()
 	for i, dir := range []string{"topology", "by_id", "by_name"} {
-		if c.config.GetKeepalive().GetEnabled() {
+		if keepalive {
 			v := discovery
 			if i == 0 {
 				v = topology
 			}
 			actor := c.AddKeepaliveActor(v, discoveryKey(m.owner, prefix+dir))
+			if actor == nil {
+				return fail(dir, "keepalive")
+			}
 			c.mu.Lock()
 			c.actors[i] = actor
 			c.mu.Unlock()
@@ -224,13 +231,25 @@ func (m *ServiceDiscoveryModule) startContext(parent context.Context, c *Cluster
 			cb, release := m.watchWrapper(c, dir, false)
 			c.releaseWatch[i] = release
 			c.watchers[i] = c.AddWatcher(prefix+dir, "+1", cb)
+			if c.watchers[i] == nil {
+				return fail(dir, "watcher")
+			}
 		}
 	}
-	if !wait {
-		return nil
+	if wait && keepalive {
+		actors := c.internalActors()
+		if err := c.waitForKeepalives(parent, actors[:], m.ctx.Done(), m.inbox, m.apply); err != nil {
+			m.resetActors(c)
+			return err
+		}
 	}
-	actors := c.internalActors()
-	return c.waitForKeepalives(parent, actors[:], m.ctx.Done(), m.inbox, m.apply)
+	c.started = true
+	return nil
+}
+
+// InitServiceDiscoveryKeepalivesWatchers initializes internal actors and watchers for one registry context.
+func (m *ServiceDiscoveryModule) InitServiceDiscoveryKeepalivesWatchers(parent context.Context, c *ClusterContext, checkKeepaliveActorStartSuccess bool) error {
+	return m.startContext(parent, c, checkKeepaliveActorStartSuccess)
 }
 
 func (m *ServiceDiscoveryModule) Reload() error {
@@ -310,6 +329,18 @@ func (m *ServiceDiscoveryModule) Tick(ctx context.Context) bool {
 }
 func (m *ServiceDiscoveryModule) Stop() (bool, error) {
 	m.cancel()
+	resetState := func(c *ClusterContext) {
+		m.resetActors(c)
+		c.mu.Lock()
+		c.snapshots = [2]map[uint64]struct{}{}
+		c.mu.Unlock()
+	}
+	resetState(m.primary)
+	for _, c := range m.contexts {
+		if c != m.primary {
+			resetState(c)
+		}
+	}
 	if m.stopped == nil {
 		m.stopped = make([]<-chan struct{}, 0, len(m.contexts))
 		for i := len(m.contexts) - 1; i >= 0; i-- {
@@ -369,6 +400,9 @@ func eventKey(key []byte) (uint64, string) {
 	return id, s[:p]
 }
 func (m *ServiceDiscoveryModule) apply(f watchFrame) {
+	if m.ctx.Err() != nil {
+		return
+	}
 	f.source.mu.Lock()
 	select {
 	case <-f.done:
@@ -401,14 +435,14 @@ func (m *ServiceDiscoveryModule) apply(f watchFrame) {
 	}
 	f.source.mu.Unlock()
 	var oldNodes map[*etcdcli.EtcdDiscoveryNode]bool
-	var oldTopology map[uint64]bool
+	var oldTopology map[uint64]etcdcli.EtcdDataVersion
 	if snapshot {
 		if f.dir == "topology" {
-			oldTopology = map[uint64]bool{}
+			oldTopology = map[uint64]etcdcli.EtcdDataVersion{}
 			m.mu.RLock()
 			for id, e := range m.topology {
 				if e.ContextID == f.source.id {
-					oldTopology[id] = true
+					oldTopology[id] = e.Version
 				}
 			}
 			m.mu.RUnlock()
@@ -480,8 +514,8 @@ func (m *ServiceDiscoveryModule) apply(f watchFrame) {
 	for n := range oldNodes {
 		m.removeNode(n)
 	}
-	for id := range oldTopology {
-		m.applyTopology(f.source.id, etcdcli.WatchDelete, &pb.AtappTopologyInfo{Id: id}, etcdcli.EtcdDataVersion{})
+	for id, version := range oldTopology {
+		m.applyTopology(f.source.id, etcdcli.WatchDelete, &pb.AtappTopologyInfo{Id: id}, version)
 	}
 }
 func (m *ServiceDiscoveryModule) applyNode(origin uint64, t etcdcli.EtcdWatchEvent, info *pb.AtappDiscovery, v etcdcli.EtcdDataVersion, byID, byName *etcdcli.EtcdDiscoveryNode) {
@@ -489,13 +523,22 @@ func (m *ServiceDiscoveryModule) applyNode(origin uint64, t etcdcli.EtcdWatchEve
 		return
 	}
 	if t == etcdcli.WatchDelete {
-		var notify *etcdcli.EtcdDiscoveryNode
-		for _, n := range []*etcdcli.EtcdDiscoveryNode{byID, byName} {
-			if n != nil && n != notify {
-				n.UpdateVersion(v, true)
-				m.nodes.RemoveNode(n)
-				notify = n
-			}
+		if byID != byName &&
+			(byID == nil || byID.GetContextAddr() != origin) &&
+			(byName == nil || byName.GetContextAddr() != origin) {
+			return
+		}
+		if byID != nil {
+			byID.UpdateVersion(v, true)
+			m.nodes.RemoveNode(byID)
+		}
+		if byName != nil && byName != byID {
+			byName.UpdateVersion(v, true)
+			m.nodes.RemoveNode(byName)
+		}
+		notify := byName
+		if notify == nil {
+			notify = byID
 		}
 		if notify != nil {
 			m.notifyDiscovery(t, notify)
@@ -590,6 +633,16 @@ func (m *ServiceDiscoveryModule) applyTopology(origin uint64, t etcdcli.EtcdWatc
 }
 
 func (m *ServiceDiscoveryModule) resetActors(c *ClusterContext) {
+	c.ResetInternalWatchersAndKeepalives()
+}
+
+// ResetContextInternalWatchersAndKeepalives resets internal resources in the primary registry context.
+func (m *ServiceDiscoveryModule) ResetContextInternalWatchersAndKeepalives() {
+	m.resetActors(m.GetClusterContext())
+}
+
+// ResetInternalWatchersAndKeepalives resets this context and permits a later initialization retry.
+func (c *ClusterContext) ResetInternalWatchersAndKeepalives() {
 	c.started = false
 	for i, w := range c.watchers {
 		if release := c.releaseWatch[i]; release != nil {
@@ -656,6 +709,13 @@ func (m *ServiceDiscoveryModule) GetConfigurePath() string {
 	return "/"
 }
 func (m *ServiceDiscoveryModule) AddKeepaliveActor(value, path string) *etcdcli.EtcdKeepalive {
+	if value == "" {
+		var err error
+		value, err = encodeRecord(m.owner.PackDiscovery())
+		if err != nil {
+			return nil
+		}
+	}
 	if c := m.GetClusterContext(); c != nil {
 		return c.AddKeepaliveActor(value, path)
 	}
@@ -701,6 +761,114 @@ func (c *ClusterContext) AddDiscoveryWatcherByNameCallback(fn func(DiscoveryWatc
 func (c *ClusterContext) AddTopologyWatcherCallback(fn func(TopologyWatchEvent)) func() {
 	return c.topologyEvents.add(fn)
 }
+
+func (m *ServiceDiscoveryModule) initSlotWatcher(c *ClusterContext, slot int, dir string) error {
+	if c == nil {
+		c = m.GetClusterContext()
+	}
+	if c == nil {
+		return types.EN_ATAPP_ERR_NOT_INITED
+	}
+	c.mu.Lock()
+	if c.watchers[slot] != nil {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+	cb, release := m.watchWrapper(c, dir, false)
+	w := c.AddWatcher(c.GetConfigurePath()+dir, "+1", cb)
+	if w == nil {
+		release()
+		return fmt.Errorf("create etcd watcher for %s failed", dir)
+	}
+	c.mu.Lock()
+	c.releaseWatch[slot] = release
+	c.watchers[slot] = w
+	c.mu.Unlock()
+	return nil
+}
+
+func (m *ServiceDiscoveryModule) initSlotKeepalive(c *ClusterContext, slot int, dir, value string) (*etcdcli.EtcdKeepalive, error) {
+	if c == nil {
+		c = m.GetClusterContext()
+	}
+	if c == nil {
+		return nil, types.EN_ATAPP_ERR_NOT_INITED
+	}
+	c.mu.Lock()
+	if c.actors[slot] != nil {
+		existing := c.actors[slot]
+		c.mu.Unlock()
+		existing.SetValue(value)
+		return existing, nil
+	}
+	c.mu.Unlock()
+	if value == "" {
+		var err error
+		if slot == 0 {
+			value, err = encodeRecord(m.owner.PackTopology())
+		} else {
+			value, err = encodeRecord(m.owner.PackDiscovery())
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	actor := c.AddKeepaliveActor(value, discoveryKey(m.owner, c.GetConfigurePath()+dir))
+	if actor == nil {
+		return nil, fmt.Errorf("create etcd keepalive for %s failed", dir)
+	}
+	c.mu.Lock()
+	c.actors[slot] = actor
+	c.mu.Unlock()
+	return actor, nil
+}
+
+func (m *ServiceDiscoveryModule) InitTopologyWatcher(c *ClusterContext) error {
+	return m.initSlotWatcher(c, 0, "topology")
+}
+func (m *ServiceDiscoveryModule) InitDiscoveryWatcherByID(c *ClusterContext) error {
+	return m.initSlotWatcher(c, 1, "by_id")
+}
+func (m *ServiceDiscoveryModule) InitDiscoveryWatcherByName(c *ClusterContext) error {
+	return m.initSlotWatcher(c, 2, "by_name")
+}
+func (m *ServiceDiscoveryModule) InitTopologyKeepalive(c *ClusterContext, value string) (*etcdcli.EtcdKeepalive, error) {
+	return m.initSlotKeepalive(c, 0, "topology", value)
+}
+func (m *ServiceDiscoveryModule) InitDiscoveryKeepaliveByID(c *ClusterContext, value string) (*etcdcli.EtcdKeepalive, error) {
+	return m.initSlotKeepalive(c, 1, "by_id", value)
+}
+func (m *ServiceDiscoveryModule) InitDiscoveryKeepaliveByName(c *ClusterContext, value string) (*etcdcli.EtcdKeepalive, error) {
+	return m.initSlotKeepalive(c, 2, "by_name", value)
+}
+func (m *ServiceDiscoveryModule) AddDiscoveryWatcherByIDCallback(c *ClusterContext, fn func(DiscoveryWatchEvent)) (func(), error) {
+	if c == nil {
+		c = m.GetClusterContext()
+	}
+	if err := m.InitDiscoveryWatcherByID(c); err != nil {
+		return func() {}, err
+	}
+	return c.AddDiscoveryWatcherByIDCallback(fn), nil
+}
+func (m *ServiceDiscoveryModule) AddDiscoveryWatcherByNameCallback(c *ClusterContext, fn func(DiscoveryWatchEvent)) (func(), error) {
+	if c == nil {
+		c = m.GetClusterContext()
+	}
+	if err := m.InitDiscoveryWatcherByName(c); err != nil {
+		return func() {}, err
+	}
+	return c.AddDiscoveryWatcherByNameCallback(fn), nil
+}
+func (m *ServiceDiscoveryModule) AddTopologyWatcherCallback(c *ClusterContext, fn func(TopologyWatchEvent)) (func(), error) {
+	if c == nil {
+		c = m.GetClusterContext()
+	}
+	if err := m.InitTopologyWatcher(c); err != nil {
+		return func() {}, err
+	}
+	return c.AddTopologyWatcherCallback(fn), nil
+}
 func discoveryKey(app DiscoveryOwner, prefix string) string {
 	return fmt.Sprintf("%s/%s-%d", prefix, app.GetAppName(), app.GetId())
 }
@@ -733,6 +901,9 @@ func (m *ServiceDiscoveryModule) GetTopologyInfoSet() map[uint64]TopologyStorage
 	return out
 }
 func (m *ServiceDiscoveryModule) GetConfigure() *pb.AtappEtcd {
+	if m.owner != nil {
+		return m.owner.GetConfig().ConfigPb.GetEtcd().Clone()
+	}
 	return m.GetClusterContext().GetConfigure()
 }
 func (c *ClusterContext) RemoveKeepaliveActor(a *etcdcli.EtcdKeepalive) bool {

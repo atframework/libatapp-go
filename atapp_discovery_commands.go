@@ -1,6 +1,7 @@
 package libatapp
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -67,6 +68,17 @@ func (app *AppInstance) discoveryCommand(argv []string) ([]string, connectors.Co
 		app.reloadRequested.Store(true)
 		return nil, 0
 	default:
-		return nil, connectors.Code(-1)
+		if app.commandManager == nil {
+			return nil, connectors.Code(-1)
+		}
+		lines, err := app.commandManager.ExecuteCommandWithResponse(app, argv[0], argv[1:])
+		if err == nil {
+			return lines, connectors.OK
+		}
+		var code connectors.Code
+		if errors.As(err, &code) {
+			return lines, code
+		}
+		return lines, connectors.Code(-1)
 	}
 }

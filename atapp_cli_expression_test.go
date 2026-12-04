@@ -13,7 +13,7 @@ func TestSetupOptionsConfigExpandsEnvExpression(t *testing.T) {
 	t.Setenv("TEST_CONFIG_DIR", "/etc/myapp")
 	t.Setenv("TEST_CONFIG_NAME", "app.yaml")
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--config", "${TEST_CONFIG_DIR}/${TEST_CONFIG_NAME}",
@@ -29,7 +29,7 @@ func TestSetupOptionsConfigExpandsEnvWithDefault(t *testing.T) {
 	t.Setenv("TEST_UNSET_CONFIG_PATH", "")
 	require.NoError(t, os.Unsetenv("TEST_UNSET_CONFIG_PATH"))
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--config", "${TEST_UNSET_CONFIG_PATH:-/default/config.yaml}",
@@ -43,7 +43,7 @@ func TestSetupOptionsConfigExpandsEnvWithDefault(t *testing.T) {
 func TestSetupOptionsPidExpandsEnvExpression(t *testing.T) {
 	t.Setenv("TEST_PID_DIR", "/var/run")
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--pid", "${TEST_PID_DIR}/myapp.pid",
@@ -58,7 +58,7 @@ func TestSetupOptionsPidExpandsEnvWithDefault(t *testing.T) {
 	t.Setenv("TEST_UNSET_PID_PATH", "")
 	require.NoError(t, os.Unsetenv("TEST_UNSET_PID_PATH"))
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--pid", "${TEST_UNSET_PID_PATH:-/tmp/default.pid}",
@@ -72,7 +72,7 @@ func TestSetupOptionsPidExpandsEnvWithDefault(t *testing.T) {
 func TestSetupOptionsStartupLogExpandsEnvExpression(t *testing.T) {
 	t.Setenv("TEST_LOG_FILE", "app_startup.log")
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--startup-log", "stdout,${TEST_LOG_FILE}",
@@ -87,7 +87,7 @@ func TestSetupOptionsStartupLogExpandsEnvWithDefault(t *testing.T) {
 	t.Setenv("TEST_UNSET_LOG_FILE", "")
 	require.NoError(t, os.Unsetenv("TEST_UNSET_LOG_FILE"))
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--startup-log", "${TEST_UNSET_LOG_FILE:-stderr}",
@@ -101,7 +101,7 @@ func TestSetupOptionsStartupLogExpandsEnvWithDefault(t *testing.T) {
 func TestSetupOptionsCrashOutputFileExpandsEnvExpression(t *testing.T) {
 	t.Setenv("TEST_CRASH_DIR", "/var/log/crash")
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--crash-output-file", "${TEST_CRASH_DIR}/crash.log",
@@ -116,7 +116,7 @@ func TestSetupOptionsCrashOutputFileExpandsEnvWithDefault(t *testing.T) {
 	t.Setenv("TEST_UNSET_CRASH_FILE", "")
 	require.NoError(t, os.Unsetenv("TEST_UNSET_CRASH_FILE"))
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--crash-output-file", "${TEST_UNSET_CRASH_FILE:-/tmp/crash_default.log}",
@@ -128,7 +128,7 @@ func TestSetupOptionsCrashOutputFileExpandsEnvWithDefault(t *testing.T) {
 
 // TestSetupOptionsLiteralDollarEscape verifies that \$ produces a literal $ sign.
 func TestSetupOptionsLiteralDollarEscape(t *testing.T) {
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--config", `\$not_a_var/config.yaml`,
@@ -140,7 +140,7 @@ func TestSetupOptionsLiteralDollarEscape(t *testing.T) {
 
 // TestSetupOptionsNoExpansionWhenNoEnvSyntax verifies plain values pass through unchanged.
 func TestSetupOptionsNoExpansionWhenNoEnvSyntax(t *testing.T) {
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--config", "/plain/path/config.yaml",
@@ -162,7 +162,7 @@ func TestSetupOptionsNestedEnvExpression(t *testing.T) {
 	require.NoError(t, os.Unsetenv("TEST_OUTER_VAR"))
 	t.Setenv("TEST_INNER_VAR", "inner_value")
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--config", "${TEST_OUTER_VAR:-${TEST_INNER_VAR}}/config.yaml",
@@ -176,7 +176,7 @@ func TestSetupOptionsNestedEnvExpression(t *testing.T) {
 func TestSetupOptionsConditionalWord(t *testing.T) {
 	t.Setenv("TEST_COND_VAR", "something")
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--pid", "/run/${TEST_COND_VAR:+custom}/app.pid",
@@ -191,7 +191,7 @@ func TestSetupOptionsConditionalWordUnset(t *testing.T) {
 	t.Setenv("TEST_COND_UNSET", "")
 	require.NoError(t, os.Unsetenv("TEST_COND_UNSET"))
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--pid", "/run/${TEST_COND_UNSET:+custom}/app.pid",
@@ -206,7 +206,7 @@ func TestSetupOptionsMultipleEnvVarsInOneParam(t *testing.T) {
 	t.Setenv("TEST_HOST", "localhost")
 	t.Setenv("TEST_PORT", "8080")
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	err := app.setupOptions([]string{
 		"--config", "/srv/${TEST_HOST}/${TEST_PORT}/config.yaml",

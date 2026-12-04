@@ -161,6 +161,11 @@ func (m *EtcdModule) waitForKeepalives(parent context.Context, actors []*etcdcli
 	if !m.IsEtcdEnabled() {
 		return fmt.Errorf("etcd discovery is disabled")
 	}
+	for _, a := range actors {
+		if a == nil {
+			return fmt.Errorf("etcd keepalive actor is nil")
+		}
+	}
 	config := m.GetConfigure()
 	cluster := m.GetEtcdCluster()
 	timeout := config.GetInit().GetTimeout().AsDuration()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -63,21 +64,30 @@ func (w *EtcdWatcher) emit(ctx context.Context, r WatchResponse) {
 }
 func (c *EtcdCluster) AddWatcher(w *EtcdWatcher) bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.initLocked()
 	if c.closing || w == nil || w.owner != c || slices.Contains(c.watchers, w) {
+		c.mu.Unlock()
 		return false
 	}
 	c.watchers = append(c.watchers, w)
+	active := c.running
+	c.mu.Unlock()
+	if active {
+		w.Active()
+	}
 	return true
 }
 func (c *EtcdCluster) RemoveWatcher(w *EtcdWatcher) bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	i := slices.Index(c.watchers, w)
 	if i < 0 {
+		c.mu.Unlock()
 		return false
 	}
 	c.watchers = slices.Delete(c.watchers, i, i+1)
+	c.mu.Unlock()
+	// Cancellation follows membership removal and never runs under the cluster
+	// lock, so a watcher callback can remove itself or close the cluster.
 	w.Close()
 	return true
 }
@@ -137,12 +147,17 @@ func waitFor(ctx context.Context, d time.Duration) bool {
 		return true
 	}
 }
+func watcherStartupDelay(o WatchOptions) time.Duration {
+	delay := o.StartupDelayMin
+	if o.StartupDelayMax > delay {
+		delay += time.Duration(rand.Int64N(int64(o.StartupDelayMax - delay)))
+	}
+	return delay
+}
+
 func (w *EtcdWatcher) run(ctx context.Context) {
 	o := w.GetOptions()
-	if delay := o.StartupDelayMin; delay > 0 {
-		if o.StartupDelayMax > delay {
-			delay = time.Duration(rand.Int64N(int64(o.StartupDelayMax - delay)))
-		}
+	if delay := watcherStartupDelay(o); delay > 0 {
 		if !waitFor(ctx, delay) {
 			return
 		}
@@ -152,13 +167,18 @@ func (w *EtcdWatcher) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		o = w.GetOptions()
 		var err error
+		immediate := false
 		if revision == 0 || retry {
 			end := w.end
+			timeout := duration(o.GetRequestTimeout, 3*time.Minute)
 			if retry {
 				end = ""
+				// A retry range only refreshes authorization/revision state. It
+				// must not inherit the potentially huge initial snapshot timeout.
+				timeout = time.Duration(w.owner.GetHTTPTimeoutMs()) * time.Millisecond
 			}
 			var snapshot RangeResponse
-			getCtx, cancel := context.WithTimeout(ctx, duration(o.GetRequestTimeout, 3*time.Minute))
+			getCtx, cancel := context.WithTimeout(ctx, timeout)
 			err = w.owner.request(getCtx, "/v3/kv/range", PackKeyRange(w.path, end), func(d *json.Decoder) error { return d.Decode(&snapshot) })
 			cancel()
 			if err == nil && !retry {
@@ -184,7 +204,8 @@ func (w *EtcdWatcher) run(ctx context.Context) {
 				cancel()
 				return
 			}
-			_ = w.owner.ExecuteRequest(req, func(d *json.Decoder) error {
+			canceled := false
+			err = w.owner.ExecuteRequest(req, func(d *json.Decoder) error {
 				for watchCtx.Err() == nil {
 					var r WatchResponse
 					if e := d.Decode(&r); e != nil {
@@ -196,6 +217,7 @@ func (w *EtcdWatcher) run(ctx context.Context) {
 					}
 					w.emit(watchCtx, r)
 					if r.Canceled {
+						canceled = true
 						if previous < r.CompactRevision {
 							revision = 0
 						}
@@ -206,6 +228,13 @@ func (w *EtcdWatcher) run(ctx context.Context) {
 			})
 			cancel()
 			retry = revision > 0
+			// Scheduled timeout, clean HTTP EOF, and server cancellation are
+			// normal watch lifecycles; waiting RetryInterval would needlessly
+			// leave a gap in discovery updates.
+			immediate = canceled || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF)
+		}
+		if immediate {
+			continue
 		}
 		if !waitFor(ctx, duration(o.RetryInterval, 15*time.Second)) {
 			return

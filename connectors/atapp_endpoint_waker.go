@@ -63,7 +63,7 @@ func (e *Endpoint) reschedule() {
 		if len(e.queue) > 0 {
 			t := e.queue[0].expires
 			if e.ready() != nil {
-				t = time.Now()
+				t = e.now()
 			}
 			if at.IsZero() || t.Before(at) {
 				at = t

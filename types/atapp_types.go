@@ -37,7 +37,19 @@ const (
 	AppFlagInTick
 	AppFlagDestroying
 	AppFlagDisableAtbusFallback
+	AppFlagForkPrepared
 )
+
+// ForkMode specifies how a forked child process will be used.
+type ForkMode uint8
+
+const (
+	ForkModeExecChild ForkMode = iota
+	ForkModeReinitializeChild
+)
+
+// AppTimerHandle identifies an application-owned custom timer.
+type AppTimerHandle uint64
 
 // App 配置
 type AppConfig struct {
@@ -50,6 +62,7 @@ type AppConfig struct {
 	PidFile      string
 	ExecutePath  string
 	IdCmd        string // from -id command line argument
+	IdMaskCmd    string // from -id-mask command line argument
 
 	// 日志配置
 	StartupLog       []string
@@ -80,11 +93,13 @@ type EventHandler func(AppImpl, *AppActionSender) int
 // App 应用接口
 type AppImpl interface {
 	Run(arguments []string) error
+	RunCommand(arguments []string) error
 
 	Init(arguments []string) error
 	RunOnce(tickTimer *time.Ticker) error
 	Stop() error
 	Reload() error
+	Listen(address string) error
 
 	GetId() uint64
 	GetTypeId() uint64
@@ -94,9 +109,19 @@ type AppImpl interface {
 	GetHashCode() string
 	GetAppVersion() string
 	GetBuildVersion() string
+	SetAppVersion(version string)
+	SetBuildVersion(version string)
 	GetConfigFile() string
+	GetMetadata() *atframe_protocol.AtappMetadata
+	GetArea() *atframe_protocol.AtappArea
+	GetRuntimeStatefulPodIndex() int32
+	IsCurrentUpgradeMode() bool
 
 	GetSysNow() time.Time
+	SetSysNow(now time.Time)
+	AddCustomTimer(delta time.Duration, callback func()) AppTimerHandle
+	AddCustomTimerAt(deadline time.Time, callback func()) AppTimerHandle
+	RemoveCustomTimer(handle AppTimerHandle)
 
 	AddModule(typeInst lu.TypeID, module AppModuleImpl) error
 
@@ -105,6 +130,10 @@ type AppImpl interface {
 	// 消息相关
 	SendMessage(targetId uint64, msgType int32, data []byte) error
 	SendMessageByName(targetName string, msgType int32, data []byte) error
+	SendMessageByIDWithOptions(targetId uint64, msg *Message) error
+	SendMessageByNameWithOptions(targetName string, msg *Message) error
+	PackDiscovery() *atframe_protocol.AtappDiscovery
+	PackTopology() *atframe_protocol.AtappTopologyInfo
 
 	// 事件相关
 	SetEventHandler(eventType string, handler EventHandler)
@@ -115,6 +144,14 @@ type AppImpl interface {
 
 	// 配置相关
 	GetConfig() *AppConfig
+	SetAPIVersion(value string)
+	SetKind(value string)
+	SetGroup(value string)
+	SetMetadataScope(value string)
+	SetMetadataName(value string)
+	SetMetadataNamespaceName(value string)
+	SetMetadataLabel(key, value string)
+	SetArea(area *atframe_protocol.AtappArea)
 	LoadConfig(configFile string, configurePrefixPath string, loadEnvironemntPrefix string, existedKeys *ConfigExistedIndex) error
 	LoadConfigByPath(target proto.Message,
 		configurePrefixPath string, loadEnvironemntPrefix string,

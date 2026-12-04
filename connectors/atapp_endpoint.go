@@ -163,20 +163,24 @@ type pendingMessage struct {
 	expires time.Time
 }
 type Endpoint struct {
-	waker                     *EndpointWaker
-	discovery                 *etcdcli.EtcdDiscoveryNode
-	gc, wake                  time.Time
-	mu                        sync.Mutex
-	handles                   []*ConnectionHandle
-	queue                     []pendingMessage
-	bytes, maxBytes, maxCount uint64
-	timeout                   time.Duration
-	closed, sending           bool
-	response                  func(types.Message, Code)
+	waker                      *EndpointWaker
+	discovery                  *etcdcli.EtcdDiscoveryNode
+	appliedVersion             etcdcli.EtcdDataVersion
+	appliedInheritedLabelsHash uint64
+	onUpdateDiscovery          func(*etcdcli.EtcdDiscoveryNode)
+	gc, wake                   time.Time
+	mu                         sync.Mutex
+	handles                    []*ConnectionHandle
+	queue                      []pendingMessage
+	bytes, maxBytes, maxCount  uint64
+	timeout                    time.Duration
+	gcTimeout                  time.Duration
+	closed, sending            bool
+	response                   func(types.Message, Code)
 }
 
 func NewEndpoint(timeout time.Duration, maxBytes, maxCount uint64, response func(types.Message, Code), wakers ...*EndpointWaker) *Endpoint {
-	e := &Endpoint{timeout: timeout, maxBytes: maxBytes, maxCount: maxCount, response: response}
+	e := &Endpoint{timeout: timeout, gcTimeout: 60 * time.Second, maxBytes: maxBytes, maxCount: maxCount, response: response}
 	if len(wakers) != 0 {
 		e.waker = wakers[0]
 	}
@@ -361,10 +365,46 @@ func (e *Endpoint) GetPendingMessageCount() int {
 	return len(e.queue)
 }
 
+func (e *Endpoint) SetOnUpdateDiscovery(fn func(*etcdcli.EtcdDiscoveryNode)) {
+	e.mu.Lock()
+	e.onUpdateDiscovery = fn
+	e.mu.Unlock()
+}
+
+func (e *Endpoint) now() time.Time {
+	if owner := e.GetOwner(); owner != nil {
+		return owner.GetSysNow()
+	}
+	return time.Now()
+}
+
 func (e *Endpoint) UpdateDiscovery(n *etcdcli.EtcdDiscoveryNode) {
+	var currentInheritedHash uint64
+	if owner, ok := e.GetOwner().(interface{ GetBusInheritedLabelsHash() uint64 }); ok {
+		currentInheritedHash = owner.GetBusInheritedLabelsHash()
+	}
 	e.mu.Lock()
 	e.discovery = n
+	if n == nil {
+		e.appliedVersion = etcdcli.EtcdDataVersion{}
+		e.appliedInheritedLabelsHash = 0
+		e.mu.Unlock()
+		return
+	}
+	ver := n.GetVersion()
+	if (ver.CreateRevision != 0 || ver.ModifyRevision != 0 || ver.Version != 0) &&
+		e.appliedVersion == ver &&
+		e.appliedInheritedLabelsHash == currentInheritedHash {
+		e.mu.Unlock()
+		return
+	}
+	e.appliedVersion = ver
+	e.appliedInheritedLabelsHash = currentInheritedHash
+	hook := e.onUpdateDiscovery
 	e.mu.Unlock()
+	if hook != nil {
+		hook(n)
+	}
 }
 func (e *Endpoint) GetDiscovery() *etcdcli.EtcdDiscoveryNode {
 	e.mu.Lock()
@@ -384,7 +424,12 @@ func (e *Endpoint) GetName() string {
 	return ""
 }
 func (e *Endpoint) GetPendingMessageSize() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.bytes }
-func (e *Endpoint) SetGCTimepoint(t time.Time)    { e.mu.Lock(); e.gc = t; e.mu.Unlock(); e.reschedule() }
+func (e *Endpoint) SetGCTimeout(timeout time.Duration) {
+	e.mu.Lock()
+	e.gcTimeout = timeout
+	e.mu.Unlock()
+}
+func (e *Endpoint) SetGCTimepoint(t time.Time) { e.mu.Lock(); e.gc = t; e.mu.Unlock(); e.reschedule() }
 func (e *Endpoint) NeedsGC(now time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -396,6 +441,9 @@ func (e *Endpoint) RemoveConnectionHandle(h *ConnectionHandle) {
 	if i >= 0 {
 		e.handles = slices.Delete(e.handles, i, i+1)
 		h.endpoint.CompareAndSwap(e, nil)
+		if len(e.handles) == 0 {
+			e.gc = e.now().Add(e.gcTimeout)
+		}
 	}
 	e.mu.Unlock()
 	if i >= 0 {

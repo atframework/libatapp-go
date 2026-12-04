@@ -31,101 +31,86 @@ buf generate
 package main
 
 import (
-    "fmt"
+    "context"
     "log"
+    "os"
+
     atapp "github.com/atframework/libatapp-go"
 )
 
-// Custom module example
 type MyModule struct {
+    atapp.AppModuleBase
     name string
 }
 
-func (m *MyModule) OnBind(app atapp.AppInstance) error {
-    fmt.Printf("Module %s bound to application\n", m.name)
+func (m *MyModule) Name() string { return m.name }
+
+func (m *MyModule) Init(context.Context) error {
+    log.Printf("Module %s initialized", m.name)
     return nil
 }
 
-func (m *MyModule) Setup(app atapp.AppInstance) int {
-    fmt.Printf("Module %s setup complete\n", m.name)
-    return 0
-}
-
-func (m *MyModule) Init(app atapp.AppInstance) int {
-    fmt.Printf("Module %s initialized\n", m.name)
-    return 0
-}
-
-func (m *MyModule) Ready(app atapp.AppInstance) int {
-    fmt.Printf("Module %s ready\n", m.name)
-    return 0
-}
-
-func (m *MyModule) Stop(app atapp.AppInstance) int {
-    fmt.Printf("Module %s stopped\n", m.name)
-    return 0
-}
-
-func (m *MyModule) Cleanup(app atapp.AppInstance) int {
-    fmt.Printf("Module %s cleaned up\n", m.name)
-    return 0
-}
-
 func main() {
-    // Create application instance
     app := atapp.CreateAppInstance()
-    
-    // Add custom module
-    module := &MyModule{name: "MyCustomModule"}
-    atapp.AtappAddModule[*MyModule](app, module)
-    
-    // Set custom event handler
-    app.SetEventHandler("custom_event", func(app *atapp.AppInstance, args ...interface{}) int {
-        fmt.Printf("Custom event triggered with args: %v\n", args)
-        return 0
-    })
-    
-    // Initialize and run application
-    if ret := app.Init(nil); ret != 0 {
-        log.Fatalf("Application initialization failed with code: %d", ret)
+    module := &MyModule{
+        AppModuleBase: atapp.CreateAppModuleBase(app),
+        name:          "MyCustomModule",
     }
-    
-    // Trigger custom event
-    app.TriggerEvent("custom_event", "hello", "world")
-    
-    // Run application (blocks until shutdown signal)
-    ret := app.Run([]string{}, func() int {
-        fmt.Println("Application running...")
+    if err := atapp.AtappAddModule(app, module); err != nil {
+        log.Fatal(err)
+    }
+
+    app.SetEventHandler("custom_event", func(_ atapp.AppImpl, args *atapp.AppActionSender) int {
+        log.Printf("Custom event: %v", args.Data.PrivateData)
         return 0
     })
-    
-    fmt.Printf("Application exited with code: %d\n", ret)
+    app.TriggerEvent("custom_event", &atapp.AppActionSender{
+        Data: atapp.AppActionData{App: app, PrivateData: "hello"},
+    })
+
+    // Run initializes the application when needed and blocks until shutdown.
+    // Pass the same arguments accepted by Init, for example --config app.yaml start.
+    if err := app.Run(os.Args[1:]); err != nil {
+        log.Fatal(err)
+    }
 }
 ```
 
 ### Configuration Management
 
 ```go
-// Set configuration values
-app.GetConfig().SetConfFile("config.yaml")
-app.GetConfig().SetVersion("1.0.0")
-app.GetConfig().SetAppID(12345)
-app.GetConfig().SetTypeID(67890)
+app.GetConfig().ConfigFile = "config.yaml"
+app.SetAppVersion("1.0.0")
+app.SetMetadataLabel("generation", "two")
 
-// Get configuration values
-fmt.Printf("App ID: %d\n", app.GetConfig().GetId())
-fmt.Printf("Version: %s\n", app.GetConfig().GetVersion())
+// Identity and metadata are available after configuration is loaded.
+id := app.GetId()
+metadata := app.GetMetadata()
+_, _ = id, metadata
 ```
 
 ### Command Handling
 
 ```go
-// Built-in commands
-app.ProcessCommand("version")    // Show version info
-app.ProcessCommand("help")       // Show help
-app.ProcessCommand("stop")       // Graceful shutdown
-app.ProcessCommand("reload")     // Reload configuration
+app.GetCommandManager().RegisterCommandWithResponse(
+    "echo",
+    func(_ *atapp.AppInstance, _ string, args []string) ([]string, error) {
+        return args, nil
+    },
+)
+
+response, err := app.GetCommandManager().ExecuteCommandWithResponse(
+    app,
+    "echo",
+    []string{"hello"},
+)
+_, _ = response, err
+
+// Built-in local commands use the same registry.
+err = app.RunCommand([]string{"reload"})
 ```
+
+Remote custom commands sent through the atbus command channel use the same registry and return the registered response lines.
 
 ## Architecture
 
@@ -148,10 +133,10 @@ The implementation is optimized for performance:
 
 ## Testing
 
-Run the test suite:
+Run the test suite from the module directory:
 
 ```bash
-go test -v
+GOWORK=off go test ./...
 ```
 
 Run benchmarks:
@@ -160,20 +145,20 @@ Run benchmarks:
 go test -bench=. -benchmem
 ```
 
+`TestLiveEtcdDiscovery` starts an isolated etcd process when `ATAPP_TEST_ETCD` points to an etcd binary;
+otherwise it is skipped. Set `ATAPP_TEST_CPP_ECHO` to a compatible C++ echo sample to enable the additional
+cross-language checks, and `ATAPP_TEST_CPP_PROTOSET` to compare the schema with a C++ descriptor set directly.
+
 ## TODO List (Future Enhancements)
 
-- [ ] ✅ app层管理和module结构 (Completed)
-- [ ] 协议和配置管理
-  - [ ] 服务发现配置
-  - [ ] 动态日志模块
-  - [ ] 通信层配置
-- [ ] connector抽象和接入层实现
-  - [ ] libatbus-go connector
-  - [ ] 本地回环 connector
-  - [ ] endpoint管理和消息缓存
-- [ ] etcd模块
-  - [ ] 服务发现模块接入
-- [ ] 策略路由
+- [x] app 层管理和 module 结构
+- [x] 协议和配置管理
+- [x] connector 抽象、libatbus-go/loopback connector、endpoint 管理和消息缓存
+- [x] etcd 模块和服务发现模块接入
+- [x] 策略路由
+- [x] 完整 worker pool 和 fork 生命周期
+- [ ] C ABI binding
+- [ ] mem/shm 通道（atapp 当前明确返回 channel-not-support）
 
 ## License
 

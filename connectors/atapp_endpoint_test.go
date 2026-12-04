@@ -76,6 +76,7 @@ func TestEndpointWakeOnReadyCancelAndGC(t *testing.T) {
 	now := time.Now()
 	var w EndpointWaker
 	e := NewEndpoint(time.Hour, 0, 0, nil, &w)
+	e.SetGCTimeout(2 * time.Hour)
 	e.SetGCTimepoint(now.Add(time.Hour))
 	h := &ConnectionHandle{Connector: &ConnectorLoopback{}}
 	e.AddConnectionHandle(h)
@@ -92,13 +93,41 @@ func TestEndpointWakeOnReadyCancelAndGC(t *testing.T) {
 	}
 	e.RetryPendingMessages(time.Now(), 1)
 	e.RemoveConnectionHandle(h)
-	if due := w.PopDue(now.Add(time.Hour)); len(due) != 1 || due[0] != e {
-		t.Fatal("handle removal did not schedule collection", due)
+	gc := e.GetGCTimepoint()
+	if !gc.After(now.Add(time.Hour)) {
+		t.Fatal("last handle removal did not restart collection deadline", gc)
+	}
+	if due := w.PopDue(now.Add(time.Hour)); len(due) != 0 {
+		t.Fatal("endpoint retained its stale collection deadline", due)
+	}
+	if due := w.PopDue(gc); len(due) != 1 || due[0] != e {
+		t.Fatal("renewed collection deadline was not scheduled", due)
 	}
 	e.SetGCTimepoint(now)
 	e.Reset()
 	if due := w.PopDue(now); len(due) != 0 {
 		t.Fatal("closed endpoint retained", due)
+	}
+}
+
+func TestEndpointLastHandleRemovalRestartsGC(t *testing.T) {
+	// A stale deadline must not collect messages in the same tick that a long-lived connection closes.
+	now := time.Now()
+	var w EndpointWaker
+	e := NewEndpoint(time.Hour, 0, 0, nil, &w)
+	e.SetGCTimeout(time.Hour)
+	e.SetGCTimepoint(now.Add(-time.Second))
+	h := &ConnectionHandle{Connector: &ConnectorLoopback{}}
+	e.AddConnectionHandle(h)
+	if code := e.PushForwardMessage(&app.Message{Data: []byte("pending")}, now); code != OK {
+		t.Fatal(code)
+	}
+	e.RemoveConnectionHandle(h)
+	if due := w.PopDue(time.Now()); len(due) != 0 {
+		t.Fatal("endpoint was collected using its pre-disconnect deadline", due)
+	}
+	if e.GetPendingMessageCount() != 1 || !e.GetGCTimepoint().After(now) {
+		t.Fatal("pending message or renewed GC deadline was lost")
 	}
 }
 

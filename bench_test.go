@@ -16,7 +16,7 @@ func BenchmarkAppCreation(b *testing.B) {
 }
 
 func BenchmarkTick(b *testing.B) {
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 	dir := b.TempDir()
 	conf := filepath.Join(dir, "bench.yaml")
 	require.NoError(b, os.WriteFile(conf, []byte("atapp:\n  id: '42'\n  name: bench\n"), 0600))
@@ -37,7 +37,7 @@ func BenchmarkTick(b *testing.B) {
 }
 
 // func BenchmarkModuleAdd(b *testing.B) {
-// 	app := CreateAppInstance().(*AppInstance)
+// 	app := CreateAppInstance()
 
 // 	b.ResetTimer()
 // 	for i := 0; i < b.N; i++ {
@@ -47,7 +47,7 @@ func BenchmarkTick(b *testing.B) {
 // }
 
 func BenchmarkEventTrigger(b *testing.B) {
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 	app.SetEventHandler("test", func(app AppImpl, args *AppActionSender) int {
 		return 0
 	})

@@ -120,7 +120,7 @@ func TestClusterRegistrationWatchAndClose(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	c, err := NewEtcdCluster(&pb.AtappEtcd{Hosts: []string{server.URL}}, server.Client())
+	c, err := NewEtcdCluster(&pb.AtappEtcd{Cluster: &pb.AtappEtcdCluster{AutoUpdate: false}, Hosts: []string{server.URL}}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,14 +274,14 @@ func TestWatchCompactResnapshots(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	c, err := NewEtcdCluster(&pb.AtappEtcd{Hosts: []string{server.URL}}, server.Client())
+	c, err := NewEtcdCluster(&pb.AtappEtcd{Cluster: &pb.AtappEtcdCluster{AutoUpdate: false}, Hosts: []string{server.URL}}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { <-c.Close(false) }()
 	w := NewEtcdWatcher(c, "/nodes")
 	o := w.GetOptions()
-	o.RetryInterval = time.Millisecond
+	o.RetryInterval = time.Hour
 	w.SetOptions(o)
 	frames := make(chan WatchResponse, 8)
 	w.SetEventHandler(func(r WatchResponse) { frames <- r })
@@ -322,7 +322,7 @@ func TestPreparedRequestAndShutdownCancellation(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer server.Close()
-	c, err := NewEtcdCluster(&pb.AtappEtcd{Hosts: []string{server.URL}}, server.Client())
+	c, err := NewEtcdCluster(&pb.AtappEtcd{Cluster: &pb.AtappEtcdCluster{AutoUpdate: false}, Hosts: []string{server.URL}}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +358,7 @@ func TestPreparedRequestAndShutdownCancellation(t *testing.T) {
 }
 
 func TestClusterFlagsAndLogLevels(t *testing.T) {
-	c, err := NewEtcdCluster(&pb.AtappEtcd{Hosts: []string{"http://localhost:1"}}, nil)
+	c, err := NewEtcdCluster(&pb.AtappEtcd{Cluster: &pb.AtappEtcdCluster{AutoUpdate: false}, Hosts: []string{"http://localhost:1"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +416,7 @@ func TestDisableLeaseCancelsGrant(t *testing.T) {
 		close(cancelled)
 	}))
 	defer srv.Close()
-	c, err := NewEtcdCluster(&pb.AtappEtcd{Hosts: []string{srv.URL}}, srv.Client())
+	c, err := NewEtcdCluster(&pb.AtappEtcd{Cluster: &pb.AtappEtcdCluster{AutoUpdate: false}, Hosts: []string{srv.URL}}, srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

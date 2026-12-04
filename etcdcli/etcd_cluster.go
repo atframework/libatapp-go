@@ -10,8 +10,10 @@ import (
 	log "github.com/atframework/atframe-utils-go/log"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
@@ -20,48 +22,140 @@ import (
 	"time"
 
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type EtcdClusterStats struct{ SumCreateRequests, SumSuccessRequests, SumErrorRequests, ContinueErrorRequests, ContinueSuccessRequests uint64 }
+
+type controlRequestContextKey struct{}
+
 type clusterListener struct {
 	fn     func(*EtcdCluster)
 	active atomic.Bool
 }
 type EtcdCluster struct {
-	logger                                                   *log.Logger
-	startupLevel, runtimeLevel                               slog.Level
-	logMu                                                    sync.RWMutex
-	up, down                                                 []*clusterListener
-	mu                                                       sync.Mutex
-	config                                                   atomic.Pointer[pb.AtappEtcd]
-	ownedClient                                              bool
-	client                                                   *http.Client
-	hosts                                                    []string
-	selected                                                 int
-	token                                                    string
-	lease                                                    int64
-	running, ready, closing, shutdown, busy, previousTimeout bool
-	nextMembers, nextAuth, nextLease, nextRetry              time.Time
-	actors, retryActors                                      []*EtcdKeepalive
-	enableLease                                              bool
-	cancelLease                                              context.CancelFunc
-	leaseEpoch                                               uint64
-	watchers                                                 []*EtcdWatcher
-	deletions                                                map[string]int
-	ctx                                                      context.Context
-	cancel                                                   context.CancelFunc
-	jobs                                                     sync.WaitGroup
-	closed                                                   chan struct{}
-	closeErr                                                 error
-	cancelRevoke                                             context.CancelFunc
-	stats                                                    EtcdClusterStats
-	keepaliveRetryTimes                                      uint64
+	logger                                             *log.Logger
+	startupLevel, runtimeLevel                         slog.Level
+	logMu                                              sync.RWMutex
+	up, down                                           []*clusterListener
+	mu                                                 sync.Mutex
+	config                                             atomic.Pointer[pb.AtappEtcd]
+	ownedClient                                        bool
+	client                                             *http.Client
+	hosts                                              []string
+	selected                                           int
+	token                                              string
+	lease                                              int64
+	running, ready, closing, shutdown, previousTimeout bool
+	initialized                                        bool
+	memberBusy, authBusy, leaseBusy                    bool
+	nextMembers, nextAuth, nextLease                   time.Time
+	actors, retryActors                                []*EtcdKeepalive
+	enableLease                                        bool
+	cancelLease                                        context.CancelFunc
+	leaseEpoch                                         uint64
+	watchers                                           []*EtcdWatcher
+	deletions                                          map[string]int
+	deleting                                           map[string]bool
+	ctx                                                context.Context
+	cancel                                             context.CancelFunc
+	jobs                                               sync.WaitGroup
+	closed, workersDone                                chan struct{}
+	closeErr                                           error
+	cancelRevoke                                       context.CancelFunc
+	stats                                              EtcdClusterStats
+	keepaliveRetryTimes                                uint64
+}
+
+func defaultEtcdConfig() *pb.AtappEtcd {
+	return &pb.AtappEtcd{
+		Cluster:   &pb.AtappEtcdCluster{AutoUpdate: true, UpdateInterval: durationpb.New(5 * time.Minute), RetryInterval: durationpb.New(time.Minute)},
+		Keepalive: &pb.AtappEtcdKeepalive{Timeout: durationpb.New(16 * time.Second), Ttl: durationpb.New(5 * time.Second), RetryInterval: durationpb.New(3 * time.Second)},
+		Request:   &pb.AtappEtcdRequest{Timeout: durationpb.New(10 * time.Second), InitializationTimeout: durationpb.New(3 * time.Second), ConnectTimeout: durationpb.New(5 * time.Second)},
+		Ssl:       &pb.AtappEtcdSsl{EnableAlpn: true},
+	}
+}
+
+func normalizeEtcdConfig(config *pb.AtappEtcd) *pb.AtappEtcd {
+	if config == nil {
+		return defaultEtcdConfig()
+	}
+	cfg := config.Clone()
+	defaults := defaultEtcdConfig()
+	if cfg.Cluster == nil {
+		cfg.Cluster = defaults.Cluster
+	} else {
+		if cfg.Cluster.UpdateInterval == nil {
+			cfg.Cluster.UpdateInterval = defaults.Cluster.UpdateInterval
+		}
+		if cfg.Cluster.RetryInterval == nil {
+			cfg.Cluster.RetryInterval = defaults.Cluster.RetryInterval
+		}
+	}
+	if cfg.Keepalive == nil {
+		cfg.Keepalive = defaults.Keepalive
+	} else {
+		if cfg.Keepalive.Timeout == nil {
+			cfg.Keepalive.Timeout = defaults.Keepalive.Timeout
+		}
+		if cfg.Keepalive.Ttl == nil {
+			cfg.Keepalive.Ttl = defaults.Keepalive.Ttl
+		}
+		if cfg.Keepalive.RetryInterval == nil {
+			cfg.Keepalive.RetryInterval = defaults.Keepalive.RetryInterval
+		}
+	}
+	if cfg.Request == nil {
+		cfg.Request = defaults.Request
+	} else {
+		if cfg.Request.Timeout == nil {
+			cfg.Request.Timeout = defaults.Request.Timeout
+		}
+		if cfg.Request.InitializationTimeout == nil {
+			cfg.Request.InitializationTimeout = defaults.Request.InitializationTimeout
+		}
+		if cfg.Request.ConnectTimeout == nil {
+			cfg.Request.ConnectTimeout = defaults.Request.ConnectTimeout
+		}
+	}
+	if cfg.Ssl == nil {
+		cfg.Ssl = defaults.Ssl
+	}
+	return cfg
+}
+
+func (c *EtcdCluster) configSnapshot() *pb.AtappEtcd {
+	if cfg := c.config.Load(); cfg != nil {
+		return cfg
+	}
+	return defaultEtcdConfig()
+}
+
+// initLocked also makes the zero value useful for configuration and shutdown.
+func (c *EtcdCluster) initLocked() {
+	if c.initialized {
+		return
+	}
+	c.initialized = true
+	cfg := normalizeEtcdConfig(c.config.Load())
+	c.config.Store(cfg)
+	c.hosts = slices.Clone(cfg.Hosts)
+	if len(c.hosts) > 1 {
+		c.selected = rand.IntN(len(c.hosts))
+	}
+	c.deletions = make(map[string]int)
+	c.deleting = make(map[string]bool)
+	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.closed = make(chan struct{})
+	c.workersDone = make(chan struct{})
+	c.keepaliveRetryTimes = 8
+	if c.client == nil {
+		c.client = http.DefaultClient
+	}
 }
 
 func NewEtcdCluster(config *pb.AtappEtcd, client *http.Client) (*EtcdCluster, error) {
-	if config == nil {
-		config = &pb.AtappEtcd{}
-	}
+	config = normalizeEtcdConfig(config)
 	owned := client == nil
 	if owned {
 		var err error
@@ -70,9 +164,15 @@ func NewEtcdCluster(config *pb.AtappEtcd, client *http.Client) (*EtcdCluster, er
 			return nil, err
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	c := &EtcdCluster{keepaliveRetryTimes: 8, ownedClient: owned, client: client, hosts: slices.Clone(config.Hosts), deletions: make(map[string]int), ctx: ctx, cancel: cancel, closed: make(chan struct{})}
-	c.config.Store(config.Clone())
+	c := &EtcdCluster{ownedClient: owned, client: client}
+	c.mu.Lock()
+	c.initLocked()
+	c.config.Store(config)
+	c.hosts = slices.Clone(config.Hosts)
+	if len(c.hosts) > 1 {
+		c.selected = rand.IntN(len(c.hosts))
+	}
+	c.mu.Unlock()
 	return c, nil
 }
 func newHTTPClient(conf *pb.AtappEtcd) (*http.Client, error) {
@@ -100,8 +200,12 @@ func newHTTPClient(conf *pb.AtappEtcd) (*http.Client, error) {
 	}
 	tr.DialContext = registryDialer(dial, conf.GetRequest().GetDnsCacheTimeout().AsDuration())
 	h := conf.GetHttp()
-	if raw := h.GetProxy(); raw != "" {
-		proxy, err := url.Parse(raw)
+	proxyRaw := h.GetProxy()
+	if proxyRaw != "" && !strings.Contains(proxyRaw, "://") {
+		proxyRaw = "http://" + proxyRaw
+	}
+	if proxyRaw != "" {
+		proxy, err := url.Parse(proxyRaw)
 		if err != nil || proxy.Host == "" {
 			return nil, errors.New("invalid etcd proxy")
 		}
@@ -127,7 +231,7 @@ func newHTTPClient(conf *pb.AtappEtcd) (*http.Client, error) {
 	tr.TLSClientConfig = tlsConf
 	tr.ForceAttemptHTTP2 = ssl.GetEnableAlpn()
 	// HTTPS proxies terminate their own TLS session before the target TLS handshake.
-	if proxy, _ := url.Parse(h.GetProxy()); proxy != nil && strings.EqualFold(proxy.Scheme, "https") {
+	if proxy, _ := url.Parse(proxyRaw); proxy != nil && strings.EqualFold(proxy.Scheme, "https") {
 		proxyTLS, err := registryTLS(ssl, true)
 		if err != nil {
 			return nil, err
@@ -160,7 +264,7 @@ func newHTTPClient(conf *pb.AtappEtcd) (*http.Client, error) {
 			return conn, nil
 		}
 	}
-	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
+	return &http.Client{Transport: tr}, nil
 }
 func duration(v, fallback time.Duration) time.Duration {
 	if v <= 0 {
@@ -198,6 +302,24 @@ func (c *EtcdCluster) logRequest(path string, ready, failed bool) {
 	} else if slog.LevelDebug >= threshold {
 		c.logger.LogDebug("etcd request completed", "rpc", path)
 	}
+}
+
+func (c *EtcdCluster) traceRequest(ctx context.Context, req *http.Request) *http.Request {
+	if !c.configSnapshot().GetHttp().GetDebug() {
+		return req
+	}
+	trace := &httptrace.ClientTrace{
+		GotConn:              func(httptrace.GotConnInfo) { c.logRequest(req.URL.Path, c.IsReady(), false) },
+		DNSStart:             func(info httptrace.DNSStartInfo) { c.logRequest("dns start "+info.Host, c.IsReady(), false) },
+		DNSDone:              func(info httptrace.DNSDoneInfo) { c.logRequest("dns done", c.IsReady(), info.Err != nil) },
+		ConnectStart:         func(_, addr string) { c.logRequest("connect start "+addr, c.IsReady(), false) },
+		ConnectDone:          func(_, addr string, err error) { c.logRequest("connect done "+addr, c.IsReady(), err != nil) },
+		TLSHandshakeStart:    func() { c.logRequest("TLS handshake start", c.IsReady(), false) },
+		TLSHandshakeDone:     func(_ tls.ConnectionState, err error) { c.logRequest("TLS handshake done", c.IsReady(), err != nil) },
+		WroteRequest:         func(info httptrace.WroteRequestInfo) { c.logRequest("request written", c.IsReady(), info.Err != nil) },
+		GotFirstResponseByte: func() { c.logRequest("first response byte", c.IsReady(), false) },
+	}
+	return req.WithContext(httptrace.WithClientTrace(ctx, trace))
 }
 
 func (c *EtcdCluster) AddOnEventUp(fn func(*EtcdCluster), triggerIfRunning ...bool) func() {
@@ -251,7 +373,7 @@ func (c *EtcdCluster) notifyState(list []*clusterListener) {
 }
 
 func (c *EtcdCluster) GetHTTPTimeoutMs() int64 {
-	req := c.config.Load().GetRequest()
+	req := c.configSnapshot().GetRequest()
 	timeout := req.GetInitializationTimeout().AsDuration()
 	if c.IsReady() {
 		timeout = req.GetTimeout().AsDuration()
@@ -262,13 +384,13 @@ func (c *EtcdCluster) GetHTTPTimeoutMs() int64 {
 	return timeout.Milliseconds()
 }
 func (c *EtcdCluster) GetHTTPConnectTimeoutMs() int64 {
-	return c.config.Load().GetRequest().GetConnectTimeout().AsDuration().Milliseconds()
+	return c.configSnapshot().GetRequest().GetConnectTimeout().AsDuration().Milliseconds()
 }
 func (c *EtcdCluster) GetKeepaliveLease() int64 { return c.GetLease() }
 func (c *EtcdCluster) IsAvailable() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.closing && len(c.hosts) > 0 && c.hosts[c.selected] != "" && (c.config.Load().GetAuthorization() == "" || c.token != "")
+	return !c.closing && len(c.hosts) > 0 && c.selected < len(c.hosts) && c.hosts[c.selected] != "" && (c.configSnapshot().GetAuthorization() == "" || c.token != "")
 }
 func (c *EtcdCluster) GetLease() int64            { c.mu.Lock(); defer c.mu.Unlock(); return c.lease }
 func (c *EtcdCluster) GetStats() EtcdClusterStats { c.mu.Lock(); defer c.mu.Unlock(); return c.stats }
@@ -277,7 +399,7 @@ func (c *EtcdCluster) IsRunning() bool            { c.mu.Lock(); defer c.mu.Unlo
 func (c *EtcdCluster) GetSelectedHost() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.hosts) == 0 {
+	if len(c.hosts) == 0 || c.selected >= len(c.hosts) {
 		return ""
 	}
 	return c.hosts[c.selected]
@@ -294,13 +416,22 @@ func (c *EtcdCluster) newRequest(ctx context.Context, path string, input any, re
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.initLocked()
 	if c.closing && !revoke {
 		return nil, errors.New("etcd cluster is closing")
 	}
-	if len(c.hosts) == 0 {
+	hosts := c.hosts
+	if len(hosts) == 0 && path == "/v3/cluster/member/list" {
+		hosts = c.configSnapshot().Hosts
+	}
+	if len(hosts) == 0 {
 		return nil, errors.New("etcd hosts are empty")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.hosts[c.selected], "/")+path, bytes.NewReader(data))
+	selected := c.selected
+	if selected >= len(hosts) {
+		selected = 0
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(hosts[selected], "/")+path, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
@@ -313,10 +444,10 @@ func (c *EtcdCluster) newRequest(ctx context.Context, path string, input any, re
 	if c.token != "" {
 		req.Header.Set("Authorization", c.token)
 	}
-	if ua := c.config.Load().GetHttp().GetUserAgent(); ua != "" {
+	if ua := c.configSnapshot().GetHttp().GetUserAgent(); ua != "" {
 		req.Header.Set("User-Agent", ua)
 	}
-	return req, nil
+	return c.traceRequest(ctx, req), nil
 }
 
 func (c *EtcdCluster) request(ctx context.Context, path string, input any, read func(*json.Decoder) error) error {
@@ -343,6 +474,7 @@ func (c *EtcdCluster) ExecuteRequest(req *http.Request, read func(*json.Decoder)
 
 func (c *EtcdCluster) do(req *http.Request, read func(*json.Decoder) error, revoke bool) (err error) {
 	c.mu.Lock()
+	c.initLocked()
 	if c.closing && !revoke {
 		c.mu.Unlock()
 		return errors.New("etcd cluster is closing")
@@ -362,6 +494,7 @@ func (c *EtcdCluster) do(req *http.Request, read func(*json.Decoder) error, revo
 	req = req.WithContext(ctx)
 	token := req.Header.Get("Authorization")
 	path := req.URL.Path
+	control := req.Context().Value(controlRequestContextKey{}) != nil
 	defer func() {
 		c.mu.Lock()
 		if err != nil {
@@ -369,12 +502,16 @@ func (c *EtcdCluster) do(req *http.Request, read func(*json.Decoder) error, revo
 				c.previousTimeout = true
 			}
 			c.stats.SumErrorRequests++
-			c.stats.ContinueErrorRequests++
-			c.stats.ContinueSuccessRequests = 0
+			if control {
+				c.stats.ContinueErrorRequests++
+				c.stats.ContinueSuccessRequests = 0
+			}
 		} else {
 			c.stats.SumSuccessRequests++
-			c.stats.ContinueErrorRequests = 0
-			c.stats.ContinueSuccessRequests++
+			if control {
+				c.stats.ContinueErrorRequests = 0
+				c.stats.ContinueSuccessRequests++
+			}
 		}
 		ready := c.ready
 		c.mu.Unlock()
@@ -417,6 +554,7 @@ func (c *EtcdCluster) do(req *http.Request, read func(*json.Decoder) error, revo
 	return read(json.NewDecoder(resp.Body))
 }
 func (c *EtcdCluster) call(ctx context.Context, path string, input, output any) error {
+	ctx = context.WithValue(ctx, controlRequestContextKey{}, struct{}{})
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.GetHTTPTimeoutMs())*time.Millisecond)
 	defer cancel()
 	return c.request(ctx, path, input, func(d *json.Decoder) error { return d.Decode(output) })
@@ -495,245 +633,490 @@ func (c *EtcdCluster) CreateRequestWatch(ctx context.Context, key, end string, r
 
 func (c *EtcdCluster) Tick() int {
 	c.mu.Lock()
-	if len(c.hosts) == 0 || c.closing || c.busy || time.Now().Before(c.nextRetry) {
+	c.initLocked()
+	if c.closing {
 		c.mu.Unlock()
 		return 0
 	}
-	c.busy = true
-	c.jobs.Add(1)
+	cfg := c.configSnapshot()
+	memberDue := cfg.GetCluster().GetAutoUpdate() && (len(c.hosts) > 0 || len(cfg.Hosts) > 0)
 	c.mu.Unlock()
+
+	now := time.Now()
+	started := 0
+	if memberDue {
+		started += c.startMemberUpdate(now)
+	}
+	started += c.startAuthentication(now)
+	if !c.IsAvailable() {
+		return started
+	}
+	c.mu.Lock()
+	enableLease, lease := c.enableLease, c.lease
+	c.mu.Unlock()
+	if enableLease {
+		started += c.startLease(now)
+		if lease != 0 {
+			c.activate(false)
+		}
+	} else {
+		c.activate(false)
+	}
+	started += c.startDeletions()
+	return started
+}
+
+func (c *EtcdCluster) startMemberUpdate(now time.Time) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing || c.memberBusy || now.Before(c.nextMembers) {
+		return 0
+	}
+	c.memberBusy = true
+	c.nextMembers = now.Add(c.GetConfEtcdMembersUpdateInterval())
+	c.jobs.Add(1)
 	go func() {
 		defer c.jobs.Done()
-		err := c.step(c.ctx)
+		err := c.updateMembers(c.ctx)
 		c.mu.Lock()
-		c.busy = false
+		c.memberBusy = false
 		if err != nil {
-			c.nextRetry = time.Now().Add(duration(c.config.Load().GetKeepalive().GetRetryInterval().AsDuration(), 3*time.Second))
+			c.nextMembers = time.Now().Add(c.GetConfEtcdMembersRetryInterval())
 		}
 		c.mu.Unlock()
 	}()
 	return 1
 }
-func (c *EtcdCluster) step(ctx context.Context) error {
-	now := time.Now()
+
+func (c *EtcdCluster) clearMemberHosts(cfg *pb.AtappEtcd) {
 	c.mu.Lock()
-	token := c.token
-	cfg := c.config.Load()
-	c.mu.Unlock()
-	name, password, _ := strings.Cut(cfg.Authorization, ":")
-	if name != "" && token == "" {
-		var r struct{ Token string }
-		if err := c.call(ctx, "/v3/auth/authenticate", map[string]string{"name": name, "password": password}, &r); err != nil {
-			return err
+	defer c.mu.Unlock()
+	if slices.Equal(cfg.Hosts, c.configSnapshot().Hosts) {
+		// Member data is untrusted, but explicitly configured hosts remain a
+		// usable bootstrap fallback. Never retain dynamically discovered hosts
+		// after a malformed member response.
+		c.hosts = slices.Clone(cfg.Hosts)
+		if len(c.hosts) > 1 {
+			c.selected = rand.IntN(len(c.hosts))
+		} else {
+			c.selected = 0
 		}
-		if r.Token == "" {
-			return errors.New("empty etcd token")
-		}
-		c.mu.Lock()
-		if cfg.Authorization == c.config.Load().Authorization {
-			c.token = r.Token
-		}
-		c.mu.Unlock()
-		c.nextAuth = now.Add(2 * time.Minute)
+		c.ready = false
 	}
-	if name != "" && !now.Before(c.nextAuth) {
-		if err := c.call(ctx, "/v3/auth/user/get", map[string]string{"name": name}, &struct{}{}); err != nil {
-			return err
-		}
-		c.nextAuth = now.Add(2 * time.Minute)
-	}
-	if c.config.Load().GetCluster().GetAutoUpdate() && !now.Before(c.nextMembers) {
-		var r struct {
-			Members []struct{ ClientURLs []string }
-		}
-		if err := c.call(ctx, "/v3/cluster/member/list", struct{}{}, &r); err != nil {
-			c.nextMembers = now.Add(duration(c.config.Load().GetCluster().GetRetryInterval().AsDuration(), time.Minute))
-			return err
-		}
-		var hosts []string
-		for _, member := range r.Members {
-			for _, h := range member.ClientURLs {
-				if h != "" && !slices.Contains(hosts, h) {
-					hosts = append(hosts, h)
-				}
-			}
-		}
-		if len(hosts) > 0 {
-			c.mu.Lock()
-			if slices.Equal(cfg.Hosts, c.config.Load().Hosts) && len(c.hosts) > 0 {
-				idx := slices.Index(hosts, c.hosts[c.selected])
-				c.hosts = hosts
-				c.selected = max(0, idx)
-			}
-			c.mu.Unlock()
-		}
-		c.nextMembers = now.Add(duration(c.config.Load().GetCluster().GetUpdateInterval().AsDuration(), 5*time.Minute))
-	}
-	c.mu.Lock()
-	actors := slices.Clone(c.actors)
-	lease := c.lease
-	previousLease := lease
-	enableLease := c.enableLease
-	c.mu.Unlock()
-	if enableLease && (lease == 0 || !now.Before(c.nextLease)) {
-		var r struct {
-			ID, TTL json.Number
-			Result  *struct{ ID, TTL json.Number }
-		}
-		path := "/v3/lease/keepalive"
-		b := map[string]int64{"ID": lease}
-		if lease == 0 {
-			path = "/v3/lease/grant"
-			b["TTL"] = max(1, int64(duration(c.config.Load().GetKeepalive().GetTimeout().AsDuration(), 16*time.Second)/time.Second))
-		}
-		c.mu.Lock()
-		if !c.enableLease || c.closing {
-			c.mu.Unlock()
-			return nil
-		}
-		leaseCtx, cancel := context.WithCancel(ctx)
-		epoch := c.leaseEpoch
-		c.cancelLease = cancel
-		c.mu.Unlock()
-		err := c.call(leaseCtx, path, b, &r)
-		cancel()
-		c.mu.Lock()
-		c.cancelLease = nil
-		if epoch != c.leaseEpoch {
-			c.mu.Unlock()
-			return nil
-		}
-		if err != nil {
-			c.mu.Unlock()
-			return err
-		}
-		if r.Result != nil {
-			r.ID, r.TTL = r.Result.ID, r.Result.TTL
-		}
-		id, e := signed(r.ID)
-		ttl, te := signed(r.TTL)
-		if e != nil || te != nil || ttl <= 0 || id == 0 {
-			c.lease = 0
-			listeners := c.changeRunningLocked(false)
-			c.ready = false
-			c.mu.Unlock()
-			c.notifyState(listeners)
-			return errors.New("etcd lease unavailable")
-		}
-		lease = id
-		c.lease = id
-		c.mu.Unlock()
-		c.nextLease = now.Add(duration(c.config.Load().GetKeepalive().GetTtl().AsDuration(), 5*time.Second))
-	}
-	c.mu.Lock()
-	listeners := c.changeRunningLocked(true)
-	watchers := slices.Clone(c.watchers)
-	var retry []*EtcdKeepalive
-	if lease != 0 {
-		if previousLease == lease {
-			retry = c.retryActors
-		}
-		c.retryActors = nil
-	}
-	c.mu.Unlock()
-	for _, a := range retry {
-		a.ResetValueChanged()
-	}
-	c.notifyState(listeners)
-	for _, w := range watchers {
-		w.start(c)
-	}
-	var actorErr error
-	all := slices.Clone(actors)
-	for _, a := range retry {
-		if !slices.Contains(actors, a) {
-			all = append(all, a)
-		}
-	}
-	for _, a := range all {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := a.refresh(ctx, c, lease); err != nil {
-			if actorErr == nil {
-				actorErr = err
-			}
-		}
-	}
-	c.mu.Lock()
-	c.ready = !c.closing && actorErr == nil && slices.Equal(c.actors, actors)
-	pending := make(map[string]int, len(c.deletions))
-	for k, v := range c.deletions {
-		pending[k] = v
-	}
-	c.mu.Unlock()
-	for path, tries := range pending {
-		c.mu.Lock()
-		_, active := c.deletions[path]
-		c.mu.Unlock()
-		if !active {
-			continue
-		}
-		err := c.Delete(ctx, path, "+1", false)
-		c.mu.Lock()
-		if _, ok := c.deletions[path]; ok {
-			if err == nil || uint64(tries+1) >= c.keepaliveRetryTimes {
-				delete(c.deletions, path)
-			} else {
-				c.deletions[path] = tries + 1
-			}
-		}
-		c.mu.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	return actorErr
 }
 
-// Close cancels streams immediately. The channel closes after all requests and optional revoke finish.
+var errInvalidMemberResponse = errors.New("invalid etcd member list response")
+
+type memberListResponse struct{ hosts []string }
+
+func (r *memberListResponse) UnmarshalJSON(data []byte) error {
+	var response struct{ Members json.RawMessage }
+	if err := json.Unmarshal(data, &response); err != nil {
+		return err
+	}
+	if len(response.Members) == 0 || string(response.Members) == "null" {
+		return fmt.Errorf("%w: missing members", errInvalidMemberResponse)
+	}
+	var members []struct{ ClientURLs json.RawMessage }
+	if err := json.Unmarshal(response.Members, &members); err != nil {
+		return fmt.Errorf("%w: decode members: %v", errInvalidMemberResponse, err)
+	}
+	var hosts []string
+	for _, member := range members {
+		if len(member.ClientURLs) == 0 || string(member.ClientURLs) == "null" {
+			continue
+		}
+		var urls []string
+		if err := json.Unmarshal(member.ClientURLs, &urls); err != nil {
+			return fmt.Errorf("%w: decode client URLs: %v", errInvalidMemberResponse, err)
+		}
+		for _, host := range urls {
+			if host != "" && !slices.Contains(hosts, host) {
+				hosts = append(hosts, host)
+			}
+		}
+	}
+	if len(hosts) == 0 {
+		return fmt.Errorf("%w: no usable client URL", errInvalidMemberResponse)
+	}
+	r.hosts = hosts
+	return nil
+}
+
+func (c *EtcdCluster) updateMembers(ctx context.Context) error {
+	cfg := c.configSnapshot()
+	var response memberListResponse
+	if err := c.call(ctx, "/v3/cluster/member/list", struct{}{}, &response); err != nil {
+		if errors.Is(err, errInvalidMemberResponse) {
+			c.clearMemberHosts(cfg)
+		}
+		return err
+	}
+	hosts := response.hosts
+	c.mu.Lock()
+	if slices.Equal(cfg.Hosts, c.configSnapshot().Hosts) {
+		selected := ""
+		if len(c.hosts) > 0 && c.selected < len(c.hosts) {
+			selected = c.hosts[c.selected]
+		}
+		c.hosts = hosts
+		c.selected = max(0, slices.Index(hosts, selected))
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *EtcdCluster) startAuthentication(now time.Time) int {
+	authorization := c.configSnapshot().Authorization
+	name, password, _ := strings.Cut(authorization, ":")
+	if name == "" {
+		return 0
+	}
+	c.mu.Lock()
+	if c.closing || c.authBusy || c.token != "" && now.Before(c.nextAuth) || len(c.hosts) == 0 {
+		c.mu.Unlock()
+		return 0
+	}
+	authenticate := c.token == ""
+	c.authBusy = true
+	c.jobs.Add(1)
+	c.mu.Unlock()
+	go func() {
+		defer c.jobs.Done()
+		var err error
+		if authenticate {
+			var response struct{ Token string }
+			err = c.call(c.ctx, "/v3/auth/authenticate", map[string]string{"name": name, "password": password}, &response)
+			if err == nil && response.Token == "" {
+				err = errors.New("empty etcd token")
+			}
+			if err == nil {
+				c.mu.Lock()
+				if authorization == c.configSnapshot().Authorization {
+					c.token = response.Token
+				}
+				c.mu.Unlock()
+			}
+		} else {
+			err = c.call(c.ctx, "/v3/auth/user/get", map[string]string{"name": name}, &struct{}{})
+		}
+		c.mu.Lock()
+		c.authBusy = false
+		if err == nil {
+			c.nextAuth = time.Now().Add(2 * time.Minute)
+		} else {
+			c.nextAuth = time.Now().Add(3 * time.Second)
+		}
+		c.mu.Unlock()
+		if err == nil {
+			c.Tick()
+		}
+	}()
+	return 1
+}
+
+func (c *EtcdCluster) startLease(now time.Time) int {
+	interval := c.GetConfKeepaliveInterval()
+	requestTimeout := min(time.Duration(c.GetHTTPTimeoutMs())*time.Millisecond, interval)
+	c.mu.Lock()
+	if c.closing || !c.enableLease || c.leaseBusy || len(c.hosts) == 0 || c.lease != 0 && now.Before(c.nextLease) ||
+		c.configSnapshot().Authorization != "" && c.token == "" {
+		c.mu.Unlock()
+		return 0
+	}
+	lease, epoch := c.lease, c.leaseEpoch
+	leaseCtx, cancel := context.WithCancel(c.ctx)
+	c.cancelLease = cancel
+	c.leaseBusy = true
+	c.jobs.Add(1)
+	c.mu.Unlock()
+	go func() {
+		defer c.jobs.Done()
+		ctx, timeoutCancel := context.WithTimeout(leaseCtx, requestTimeout)
+		id, ttl, err := c.requestLease(ctx, lease)
+		timeoutCancel()
+		cancel()
+		c.mu.Lock()
+		c.leaseBusy = false
+		if epoch != c.leaseEpoch {
+			c.mu.Unlock()
+			return
+		}
+		c.cancelLease = nil
+		if err != nil || id == 0 || ttl <= 0 {
+			c.nextLease = time.Now().Add(c.GetConfKeepaliveRetryInterval())
+			var listeners []*clusterListener
+			if err == nil && (id == 0 || ttl <= 0) && lease != 0 {
+				c.lease = 0
+				c.ready = false
+				listeners = c.changeRunningLocked(false)
+			}
+			c.mu.Unlock()
+			c.notifyState(listeners)
+			return
+		}
+		changed := lease != id
+		c.lease = id
+		c.nextLease = time.Now().Add(interval)
+		c.mu.Unlock()
+		c.activate(changed)
+		c.startDeletions()
+	}()
+	return 1
+}
+
+func (c *EtcdCluster) requestLease(ctx context.Context, lease int64) (int64, int64, error) {
+	var response struct {
+		ID, TTL json.Number
+		Result  *struct{ ID, TTL json.Number }
+	}
+	path := "/v3/lease/keepalive"
+	body := map[string]int64{"ID": lease}
+	if lease == 0 {
+		path = "/v3/lease/grant"
+		timeout := c.GetConfKeepaliveTimeout()
+		body["TTL"] = max(1, (int64(timeout)+int64(time.Second)-1)/int64(time.Second))
+	}
+	if err := c.call(ctx, path, body, &response); err != nil {
+		return 0, 0, err
+	}
+	if response.Result != nil {
+		response.ID, response.TTL = response.Result.ID, response.Result.TTL
+	}
+	id, err := signed(response.ID)
+	if err != nil {
+		return 0, 0, err
+	}
+	ttl, err := signed(response.TTL)
+	return id, ttl, err
+}
+
+func (c *EtcdCluster) activate(leaseChanged bool) {
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return
+	}
+	listeners := c.changeRunningLocked(true)
+	watchers := slices.Clone(c.watchers)
+	actors := slices.Clone(c.actors)
+	var retry []*EtcdKeepalive
+	if !leaseChanged {
+		retry = slices.Clone(c.retryActors)
+	}
+	c.retryActors = nil
+	c.mu.Unlock()
+	if leaseChanged {
+		for _, actor := range actors {
+			actor.ResetValueChanged()
+		}
+	}
+	for _, actor := range retry {
+		actor.ResetValueChanged()
+	}
+	c.notifyState(listeners)
+	for _, watcher := range watchers {
+		watcher.start(c)
+	}
+	for _, actor := range actors {
+		c.startActor(actor)
+	}
+	for _, actor := range retry {
+		if !slices.Contains(actors, actor) {
+			c.startActor(actor)
+		}
+	}
+	c.ResolveReady()
+}
+
+func (c *EtcdCluster) startActor(actor *EtcdKeepalive) int {
+	c.mu.Lock()
+	if c.closing || actor == nil {
+		c.mu.Unlock()
+		return 0
+	}
+	lease := c.lease
+	c.jobs.Add(1)
+	actor.mu.Lock()
+	if actor.removed || actor.lease == lease && actor.generation == actor.applied && actor.checked && actor.passed {
+		actor.mu.Unlock()
+		c.jobs.Done()
+		c.mu.Unlock()
+		return 0
+	}
+	if actor.running {
+		actor.queued = true
+		actor.mu.Unlock()
+		c.jobs.Done()
+		c.mu.Unlock()
+		return 0
+	}
+	actor.running = true
+	actor.mu.Unlock()
+	c.mu.Unlock()
+	go func() {
+		defer c.jobs.Done()
+		err := actor.refresh(c.ctx, c, lease)
+		actor.mu.Lock()
+		actor.running = false
+		queued := actor.queued
+		actor.queued = false
+		actor.mu.Unlock()
+		c.mu.Lock()
+		if err != nil && slices.Contains(c.actors, actor) {
+			c.ready = false
+			if !slices.Contains(c.retryActors, actor) {
+				c.retryActors = append(c.retryActors, actor)
+			}
+		}
+		c.mu.Unlock()
+		c.ResolveReady()
+		if queued {
+			c.startActor(actor)
+		}
+	}()
+	return 1
+}
+
+func (c *EtcdCluster) startDeletions() int {
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return 0
+	}
+	type deletion struct {
+		path  string
+		tries int
+	}
+	var pending []deletion
+	for path, tries := range c.deletions {
+		if c.deleting[path] {
+			continue
+		}
+		c.deleting[path] = true
+		pending = append(pending, deletion{path: path, tries: tries})
+		c.jobs.Add(1)
+	}
+	c.mu.Unlock()
+	for _, item := range pending {
+		go func() {
+			defer c.jobs.Done()
+			err := c.Delete(c.ctx, item.path, "+1", false)
+			if err != nil && strings.HasSuffix(err.Error(), "returned HTTP 404") {
+				err = nil
+			}
+			c.mu.Lock()
+			if tries, ok := c.deletions[item.path]; ok && tries == item.tries {
+				maximum := c.keepaliveRetryTimes
+				if maximum == 0 {
+					maximum = 8
+				}
+				if err == nil || uint64(item.tries+1) > maximum {
+					delete(c.deletions, item.path)
+				} else {
+					c.deletions[item.path] = item.tries + 1
+				}
+			}
+			delete(c.deleting, item.path)
+			c.mu.Unlock()
+		}()
+	}
+	return len(pending)
+}
+
+// Close cancels streams and prevents new callbacks immediately. The returned
+// channel closes after optional revoke and state cleanup; an already-running
+// user callback is not waited on, so it may safely wait for this channel.
 func (c *EtcdCluster) Close(revoke bool) <-chan struct{} {
 	c.mu.Lock()
+	c.initLocked()
 	if c.shutdown {
+		closed := c.closed
 		c.mu.Unlock()
-		return c.closed
+		return closed
 	}
 	c.shutdown, c.closing = true, true
 	listeners := c.changeRunningLocked(false)
 	c.ready = false
 	c.cancel()
-	for _, a := range c.actors {
-		a.Close(false)
-	}
-	for _, w := range c.watchers {
-		w.Close()
-	}
+	actors := slices.Clone(c.actors)
+	watchers := slices.Clone(c.watchers)
 	clear(c.deletions)
 	revokeCtx, cancelRevoke := context.WithCancel(context.Background())
 	c.cancelRevoke = cancelRevoke
+	closed, workersDone := c.closed, c.workersDone
+	lease := c.lease
+	c.lease = 0
+	c.running = false
+	c.actors = nil
+	c.retryActors = nil
+	c.watchers = nil
+	c.up, c.down = nil, nil
 	c.mu.Unlock()
+	for _, actor := range actors {
+		actor.Close(false)
+	}
+	for _, watcher := range watchers {
+		watcher.Close()
+	}
 	go func() {
 		defer cancelRevoke()
-		c.jobs.Wait()
-		if lease := c.GetLease(); revoke && lease != 0 {
-			c.closeErr = c.call(revokeCtx, "/v3/kv/lease/revoke", map[string]int64{"ID": lease}, &struct{}{})
-		}
-		if c.ownedClient {
-			c.client.CloseIdleConnections()
+		var closeErr error
+		if revoke && lease != 0 {
+			closeErr = c.call(revokeCtx, "/v3/kv/lease/revoke", map[string]int64{"ID": lease}, &struct{}{})
 		}
 		c.mu.Lock()
-		c.lease = 0
-		c.running = false
+		c.closeErr = closeErr
 		c.ready = false
-		c.actors = nil
-		c.retryActors = nil
-		c.watchers = nil
-		c.up, c.down = nil, nil
 		c.mu.Unlock()
-		close(c.closed)
+		close(closed)
+		go func() {
+			c.jobs.Wait()
+			if c.ownedClient {
+				c.client.CloseIdleConnections()
+			}
+			close(workersDone)
+		}()
 	}()
 	c.notifyState(listeners)
-	return c.closed
+	return closed
+}
+
+// Reset closes the cluster, waits for its old workers, and restores the same
+// defaults as a directly constructed C++ cluster. The cluster can be reused.
+func (c *EtcdCluster) Reset() {
+	closed := c.Close(false)
+	<-closed
+	c.mu.Lock()
+	workersDone := c.workersDone
+	c.mu.Unlock()
+	<-workersDone
+	c.mu.Lock()
+	c.config.Store(defaultEtcdConfig())
+	c.hosts = nil
+	c.selected = 0
+	c.token = ""
+	c.lease = 0
+	c.running, c.ready, c.closing, c.shutdown = false, false, false, false
+	c.memberBusy, c.authBusy, c.leaseBusy = false, false, false
+	c.nextMembers, c.nextAuth, c.nextLease = time.Time{}, time.Time{}, time.Time{}
+	c.enableLease = false
+	c.cancelLease = nil
+	c.leaseEpoch++
+	c.deletions = make(map[string]int)
+	c.deleting = make(map[string]bool)
+	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.closed = make(chan struct{})
+	c.workersDone = make(chan struct{})
+	c.closeErr = nil
+	c.cancelRevoke = nil
+	c.stats = EtcdClusterStats{}
+	c.keepaliveRetryTimes = 8
+	c.previousTimeout = false
+	if c.ownedClient {
+		c.client, _ = newHTTPClient(defaultEtcdConfig())
+	}
+	c.mu.Unlock()
 }
 
 // Abort cancels an outstanding revoke when the application's stop deadline expires.
@@ -749,6 +1132,7 @@ func (c *EtcdCluster) Abort() {
 
 // Reload updates the primary registry's transport without discarding its actors or lease.
 func (c *EtcdCluster) Reload(config *pb.AtappEtcd) error {
+	config = normalizeEtcdConfig(config)
 	if len(config.GetHosts()) == 0 {
 		return errors.New("etcd hosts are empty")
 	}
@@ -761,11 +1145,12 @@ func (c *EtcdCluster) Reload(config *pb.AtappEtcd) error {
 		}
 	}
 	c.mu.Lock()
+	c.initLocked()
 	if c.closing {
 		c.mu.Unlock()
 		return errors.New("etcd cluster is closing")
 	}
-	oldConfig := c.config.Load()
+	oldConfig := c.configSnapshot()
 	if !slices.Equal(oldConfig.Hosts, config.Hosts) {
 		var selected string
 		if len(c.hosts) > 0 {
@@ -790,8 +1175,16 @@ func (c *EtcdCluster) Reload(config *pb.AtappEtcd) error {
 }
 func (c *EtcdCluster) IsClosing() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.closing }
 func (c *EtcdCluster) GetCloseError() error {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed == nil {
+		return nil
+	}
 	select {
-	case <-c.closed:
+	case <-closed:
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		return c.closeErr
 	default:
 		return nil

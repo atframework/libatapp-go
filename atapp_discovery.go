@@ -28,7 +28,7 @@ type appTransport struct {
 	closed     bool
 }
 
-func NewAppInstance() *AppInstance { return CreateAppInstance().(*AppInstance) }
+func NewAppInstance() *AppInstance { return CreateAppInstance() }
 func (app *AppInstance) GetServiceDiscoveryModule() *modules.ServiceDiscoveryModule {
 	return app.discovery
 }
@@ -89,36 +89,49 @@ func (app *AppInstance) setupTransport() {
 	t.names = make(map[string]*connectors.Endpoint)
 	app.AddConnector(&t.loop)
 	app.AddConnector(&t.bus)
+	t.bus.SetNowFunc(app.GetSysNow)
 	t.bus.SetCommandHandler(app.discoveryCommand)
 	app.discovery = modules.NewServiceDiscoveryModule(app)
 	t.bus.SetDiscoverySet(app.discovery.GetGlobalDiscoverySet())
 	app.discovery.AddOnTopologyInfoEvent(func(e modules.TopologyEvent) { t.bus.UpdateTopology(e.Type, e.Info) })
 	app.discovery.AddOnNodeDiscoveryEvent(func(change modules.NodeEvent) {
-		event, n := change.Type, change.Node
-		info := n.GetDiscoveryInfo()
-		t.mu.RLock()
-		registered := slices.Clone(t.registered)
-		ep := t.ids[info.Id]
-		if ep == nil {
-			ep = t.names[info.Name]
-		}
-		t.mu.RUnlock()
-		if ep != nil {
-			if event == etcdcli.WatchDelete {
-				app.RemoveEndpoint(ep)
-			} else {
-				ep.UpdateDiscovery(n)
-			}
-		}
-		for _, c := range registered {
-			if observer, ok := c.(interface {
-				OnDiscoveryEvent(etcdcli.EtcdWatchEvent, *etcdcli.EtcdDiscoveryNode)
-			}); ok {
-				observer.OnDiscoveryEvent(event, n)
-			}
-		}
+		app.handleDiscoveryEvent(change.Type, change.Node)
 	})
 	_ = AtappAddModule(app, app.discovery) // The constructor registers the built-in module before Init.
+}
+
+func (app *AppInstance) handleDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *etcdcli.EtcdDiscoveryNode) {
+	if n == nil || n.GetDiscoveryInfo() == nil {
+		return
+	}
+	info := n.GetDiscoveryInfo()
+	t := &app.transport
+	t.mu.RLock()
+	registered := slices.Clone(t.registered)
+	byID := t.ids[info.Id]
+	byName := t.names[info.Name]
+	t.mu.RUnlock()
+	if event == etcdcli.WatchDelete {
+		app.RemoveEndpoint(byID)
+		if byName != byID {
+			app.RemoveEndpoint(byName)
+		}
+	} else {
+		ep := byID
+		if ep == nil {
+			ep = byName
+		}
+		if ep != nil {
+			ep.UpdateDiscovery(n)
+		}
+	}
+	for _, c := range registered {
+		if observer, ok := c.(interface {
+			OnDiscoveryEvent(etcdcli.EtcdWatchEvent, *etcdcli.EtcdDiscoveryNode)
+		}); ok {
+			observer.OnDiscoveryEvent(event, n)
+		}
+	}
 }
 func (app *AppInstance) GetEndpointByID(id uint64) *connectors.Endpoint {
 	t := &app.transport
@@ -182,15 +195,26 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 		return e
 	}
 	cfg := app.runtimeConfig().pb
-	e = connectors.NewEndpoint(cfg.GetTimer().GetMessageTimeout().AsDuration(), cfg.GetBus().GetSendBufferSize(), cfg.GetBus().GetSendBufferNumber(), func(m Message, c connectors.Code) {
+	msgTimeout := cfg.GetTimer().GetMessageTimeout().AsDuration()
+	if msgTimeout <= 0 {
+		msgTimeout = 5 * time.Second
+	}
+	e = connectors.NewEndpoint(msgTimeout, cfg.GetBus().GetSendBufferSize(), cfg.GetBus().GetSendBufferNumber(), func(m Message, c connectors.Code) {
+		m.DirectSourceID = app.GetId()
+		m.SourceId = e.GetID()
+		m.SourceName = e.GetName()
 		app.dispatchTransport(connectors.BusEvent{Message: m, Result: c, Response: true})
 	}, t.waker)
+	e.SetOnUpdateDiscovery(func(dn *etcdcli.EtcdDiscoveryNode) {
+		t.bus.ReloadEndpointDiscovery(dn)
+	})
 	e.UpdateDiscovery(n)
 	gc := cfg.GetTimer().GetEndpointGcTimeout().AsDuration()
-	if gc < 0 {
+	if cfg.GetTimer().GetEndpointGcTimeout() == nil || gc < 0 {
 		gc = 60 * time.Second
 	}
-	e.SetGCTimepoint(time.Now().Add(gc))
+	e.SetGCTimeout(gc)
+	e.SetGCTimepoint(app.GetSysNow().Add(gc))
 	if info.Id != 0 {
 		t.ids[info.Id] = e
 	}
@@ -236,7 +260,7 @@ func (app *AppInstance) SendMessageToNode(n *etcdcli.EtcdDiscoveryNode, msg *Mes
 	if e == nil {
 		return connectors.Closing
 	}
-	return e.PushForwardMessage(msg, time.Now()).Err()
+	return e.PushForwardMessage(msg, app.GetSysNow()).Err()
 }
 func (app *AppInstance) selfNode() *etcdcli.EtcdDiscoveryNode {
 	n := etcdcli.NewEtcdDiscoveryNode()
@@ -254,7 +278,7 @@ func (app *AppInstance) SendMessageByIDWithOptions(id uint64, msg *Message) erro
 		return connectors.Code(-1)
 	}
 	if e := app.GetEndpointByID(id); e != nil {
-		return e.PushForwardMessage(msg, time.Now()).Err()
+		return e.PushForwardMessage(msg, app.GetSysNow()).Err()
 	}
 	if id == app.GetId() {
 		return app.SendMessageToNode(app.selfNode(), msg)
@@ -278,7 +302,7 @@ func (app *AppInstance) SendMessageByNameWithOptions(name string, msg *Message) 
 		return connectors.Code(-1)
 	}
 	if e := app.GetEndpointByName(name); e != nil {
-		return e.PushForwardMessage(msg, time.Now()).Err()
+		return e.PushForwardMessage(msg, app.GetSysNow()).Err()
 	}
 	if name == app.GetAppName() {
 		return app.SendMessageToNode(app.selfNode(), msg)
@@ -289,44 +313,85 @@ func (app *AppInstance) SendMessageByNameWithOptions(name string, msg *Message) 
 	}
 	return app.SendMessageToNode(n, msg)
 }
-func (app *AppInstance) dispatchTransport(e connectors.BusEvent) {
+func (app *AppInstance) dispatchTransport(e connectors.BusEvent) int32 {
 	if e.EndpointEvent != "" {
-		app.TriggerEvent(e.EndpointEvent, &AppActionSender{Data: AppActionData{App: app, PrivateData: e}})
-		return
-	}
-	if e.Message.SourceName == "" && e.Message.SourceId != 0 {
-		if ep := app.GetEndpointByID(e.Message.SourceId); ep != nil {
-			e.Message.SourceName = ep.GetName()
+		var ret int32
+		switch e.EndpointEvent {
+		case "app_connected":
+			if fn := app.GetEvtOnAppConnected(); fn != nil {
+				ret = fn(app, e.BusEndpoint, int32(e.Result))
+			}
+		case "app_disconnected":
+			if fn := app.GetEvtOnAppDisconnected(); fn != nil {
+				ret = fn(app, e.BusEndpoint, int32(e.Result))
+			}
 		}
+		if res := app.TriggerEvent(e.EndpointEvent, &AppActionSender{Data: AppActionData{App: app, PrivateData: e}}); res != 0 && ret == 0 {
+			ret = int32(res)
+		}
+		return ret
 	}
+	var remote *connectors.Endpoint
+	if e.Message.SourceId != 0 {
+		remote = app.GetEndpointByID(e.Message.SourceId)
+	}
+	if remote == nil && e.Message.SourceName != "" {
+		remote = app.GetEndpointByName(e.Message.SourceName)
+	}
+	if e.Message.SourceName == "" && remote != nil {
+		e.Message.SourceName = remote.GetName()
+	}
+	sender := AppMessageSender{
+		DirectSourceID: e.Message.DirectSourceID,
+		ID:             e.Message.SourceId,
+		Name:           e.Message.SourceName,
+		Remote:         remote,
+	}
+	var ret int32
 	name := "forward_request"
 	if e.Response {
 		name = "forward_response"
+		if fn := app.GetEvtOnForwardResponse(); fn != nil {
+			ret = fn(app, sender, e.Message, int32(e.Result))
+		}
+	} else {
+		if fn := app.GetEvtOnForwardRequest(); fn != nil {
+			ret = fn(app, sender, e.Message)
+		}
 	}
-	app.TriggerEvent(name, &AppActionSender{Data: AppActionData{App: app, MessageData: e.Message.Data, PrivateData: e}})
+	if res := app.TriggerEvent(name, &AppActionSender{Data: AppActionData{App: app, MessageData: e.Message.Data, PrivateData: e}}); res != 0 && ret == 0 {
+		ret = int32(res)
+	}
+	return ret
 }
 func (app *AppInstance) processTransport() {
+	app.processTransportCount()
+}
+func (app *AppInstance) processTransportCount() int {
 	t := &app.transport
-	now := time.Now()
+	now := app.GetSysNow()
+	count := 0
 	for _, ev := range t.bus.Process(now) {
 		app.dispatchTransport(ev)
+		count++
 	}
 	if t.bus.TakeTopologyChanged() {
 		app.discovery.SetMaybeUpdateKeepaliveTopologyValue()
 	}
 	limit := int(app.runtimeConfig().pb.GetBus().GetLoopTimes())
 	for _, e := range t.waker.PopDue(now) {
-		e.RetryPendingMessages(now, limit)
+		count += e.RetryPendingMessages(now, limit)
 		if e.NeedsGC(now) {
 			app.RemoveEndpoint(e)
 		}
 	}
-	t.loop.Process(limit, func(msg Message) {
+	count += t.loop.Process(limit, func(msg Message) {
 		msg.DirectSourceID = app.GetId()
 		msg.SourceId = app.GetId()
 		msg.SourceName = app.GetAppName()
 		app.dispatchTransport(connectors.BusEvent{Message: msg})
 	})
+	return count
 }
 func (app *AppInstance) closeTransport() {
 	t := &app.transport

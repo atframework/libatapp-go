@@ -443,6 +443,15 @@ func (s *EtcdDiscoverySet) GetNodeHashByConsistentHash(key []byte, rule *pb.Atap
 	}
 	return out[0]
 }
+func (s *EtcdDiscoverySet) GetNodeHashByConsistentHashUint64(key uint64, rule *pb.AtappMetadata) NodeHash {
+	return s.GetNodeHashByConsistentHash(idBytes(key), rule)
+}
+func (s *EtcdDiscoverySet) GetNodeHashByConsistentHashInt64(key int64, rule *pb.AtappMetadata) NodeHash {
+	return s.GetNodeHashByConsistentHashUint64(uint64(key), rule)
+}
+func (s *EtcdDiscoverySet) GetNodeHashByConsistentHashString(key string, rule *pb.AtappMetadata) NodeHash {
+	return s.GetNodeHashByConsistentHash([]byte(key), rule)
+}
 func (s *EtcdDiscoverySet) GetNodeByConsistentHash(key []byte, rule *pb.AtappMetadata) *EtcdDiscoveryNode {
 	return s.GetNodeHashByConsistentHash(key, rule).Node
 }

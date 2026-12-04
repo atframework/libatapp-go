@@ -440,7 +440,7 @@ func TestConfigManagementFromYaml(t *testing.T) {
 	// Set env vars needed by expression gateways in YAML
 	t.Setenv("EXPR_LOADER_COND_SET", "active-value")
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 	config := app.GetConfig()
 
 	// 测试配置加载
@@ -560,7 +560,7 @@ func TestConfigManagementFromEnvironment(t *testing.T) {
 		t.Fatalf("Failed to load env file: %v", err)
 	}
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	// 测试配置加载
 	if err := app.LoadConfig("", "atapp", "ATAPP", existedAppKeys); err != nil {
@@ -934,7 +934,7 @@ func TestExpandExpressionInConfigYaml(t *testing.T) {
 		t.Setenv(k, v)
 	}
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	// Act: load config from expression test yaml
 	existedAppKeys := libatapp_types.CreateConfigExistedIndex()
@@ -968,7 +968,7 @@ func TestExpandExpressionInConfigEnv(t *testing.T) {
 		t.Fatalf("Failed to load env file: %v", err)
 	}
 
-	app := CreateAppInstance().(*AppInstance)
+	app := CreateAppInstance()
 
 	// Act: load config from environment only (no config file)
 	existedAppKeys := libatapp_types.CreateConfigExistedIndex()

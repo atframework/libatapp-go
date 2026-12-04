@@ -22,6 +22,7 @@ type EtcdKeepalive struct {
 	cancel                   context.CancelFunc
 	closedEpoch              uint64
 	removed                  bool
+	running, queued          bool
 }
 
 func NewEtcdKeepalive(owner *EtcdCluster, path string) *EtcdKeepalive {
@@ -171,8 +172,9 @@ func (c *EtcdCluster) queueDelete(path string) {
 }
 func (c *EtcdCluster) AddKeepalive(a *EtcdKeepalive) bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.initLocked()
 	if c.closing || a == nil || a.owner != c || slices.Contains(c.actors, a) {
+		c.mu.Unlock()
 		return false
 	}
 	delete(c.deletions, a.path)
@@ -182,9 +184,19 @@ func (c *EtcdCluster) AddKeepalive(a *EtcdKeepalive) bool {
 	a.passed = false
 	a.generation++
 	a.mu.Unlock()
-	c.enableLease = true
+	if !c.enableLease {
+		c.enableLease = true
+		c.leaseEpoch++
+	}
 	c.actors = append(c.actors, a)
 	c.ready = false
+	active := c.running && c.lease != 0
+	c.mu.Unlock()
+	if active {
+		c.startActor(a)
+	} else {
+		c.Tick()
+	}
 	return true
 }
 func (c *EtcdCluster) RemoveKeepalive(a *EtcdKeepalive) bool {
