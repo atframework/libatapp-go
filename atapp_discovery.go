@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/atframework/libatapp-go/connectors"
 	"github.com/atframework/libatapp-go/etcdcli"
@@ -101,29 +100,23 @@ func (app *AppInstance) setupTransport() {
 }
 
 func (app *AppInstance) handleDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *etcdcli.EtcdDiscoveryNode) {
-	if n == nil || n.GetDiscoveryInfo() == nil {
+	if n == nil {
 		return
 	}
 	info := n.GetDiscoveryInfo()
+	if info == nil {
+		return
+	}
 	t := &app.transport
 	t.mu.RLock()
 	registered := slices.Clone(t.registered)
-	byID := t.ids[info.Id]
-	byName := t.names[info.Name]
+	ep := t.ids[info.Id]
+	if info.Id == 0 {
+		ep = t.names[info.Name]
+	}
 	t.mu.RUnlock()
-	if event == etcdcli.WatchDelete {
-		app.RemoveEndpoint(byID)
-		if byName != byID {
-			app.RemoveEndpoint(byName)
-		}
-	} else {
-		ep := byID
-		if ep == nil {
-			ep = byName
-		}
-		if ep != nil {
-			ep.UpdateDiscovery(n)
-		}
+	if event == etcdcli.WatchPut && ep != nil {
+		ep.UpdateDiscovery(n)
 	}
 	for _, c := range registered {
 		if observer, ok := c.(interface {
@@ -195,11 +188,7 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 		return e
 	}
 	cfg := app.runtimeConfig().pb
-	msgTimeout := cfg.GetTimer().GetMessageTimeout().AsDuration()
-	if msgTimeout <= 0 {
-		msgTimeout = 5 * time.Second
-	}
-	e = connectors.NewEndpoint(msgTimeout, cfg.GetBus().GetSendBufferSize(), cfg.GetBus().GetSendBufferNumber(), func(m Message, c connectors.Code) {
+	e = connectors.NewEndpoint(0, 0, 0, func(m Message, c connectors.Code) {
 		m.DirectSourceID = app.GetId()
 		m.SourceId = e.GetID()
 		m.SourceName = e.GetName()
@@ -209,11 +198,7 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 		t.bus.ReloadEndpointDiscovery(dn)
 	})
 	e.UpdateDiscovery(n)
-	gc := cfg.GetTimer().GetEndpointGcTimeout().AsDuration()
-	if cfg.GetTimer().GetEndpointGcTimeout() == nil || gc < 0 {
-		gc = 60 * time.Second
-	}
-	e.SetGCTimeout(gc)
+	gc := e.ReloadLimits(cfg)
 	e.SetGCTimepoint(app.GetSysNow().Add(gc))
 	if info.Id != 0 {
 		t.ids[info.Id] = e
@@ -393,6 +378,20 @@ func (app *AppInstance) processTransportCount() int {
 	})
 	return count
 }
+
+func (t *appTransport) reloadLimits(cfg *pb.AtappConfigure) {
+	t.loop.SetBufferLimits(cfg.GetBus().GetSendBufferNumber(), cfg.GetBus().GetSendBufferSize())
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, e := range t.ids {
+		e.ReloadLimits(cfg)
+	}
+	for _, e := range t.names {
+		// Both indexes can reference the same endpoint. ReloadLimits is idempotent.
+		e.ReloadLimits(cfg)
+	}
+}
+
 func (app *AppInstance) closeTransport() {
 	t := &app.transport
 	t.mu.Lock()

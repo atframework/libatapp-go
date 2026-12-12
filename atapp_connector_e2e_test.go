@@ -343,6 +343,18 @@ func TestE2EUpstreamForwardDownstreamPendingAndTimeout(t *testing.T) {
 	require.NoError(t, upstream.Tick())
 	require.Equal(t, int32(connectors.NodeTimeout), failedCode.Load())
 	require.Equal(t, "expire-me", failedPayload.Load())
+
+	// Existing endpoints use the reloaded limits for newly queued messages.
+	raw, err := os.ReadFile(upstream.GetConfigFile())
+	require.NoError(t, err)
+	updated := replaceOnce(string(raw), "message_timeout: 5s", "message_timeout: 3s")
+	updated = replaceOnce(updated, "send_buffer_size: 512KB", "send_buffer_size: 512KB\n    send_buffer_number: 1")
+	require.NoError(t, os.WriteFile(upstream.GetConfigFile(), []byte(updated), 0o600))
+	require.NoError(t, upstream.Reload())
+	now := upstream.GetSysNow()
+	require.Equal(t, connectors.OK, epPhantom.PushForwardMessage(&Message{Data: []byte("queued")}, now))
+	require.Equal(t, now.Add(3*time.Second), epPhantom.GetNextPendingMessageTimeout())
+	require.Equal(t, connectors.BufferLimit, epPhantom.PushForwardMessage(&Message{Data: []byte("full")}, now))
 }
 
 // Covers C++ Test Groups E & G (atapp_discovery_reconnect_test & atapp_topology_change_test):

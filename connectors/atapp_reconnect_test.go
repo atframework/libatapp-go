@@ -215,4 +215,13 @@ func TestReloadInheritedLabelsOnConnectedPeer(t *testing.T) {
 	if !maps.Equal(peer.labels, want) || len(peer.gateways) != 1 || !maps.Equal(peer.gateways[0].MatchLabels, want) {
 		t.Fatal(peer.labels, peer.gateways)
 	}
+	// Empty gateway entries leave the listen address as the only usable advertisement.
+	info := n.GetDiscoveryInfo()
+	info.Gateways[0].Address = ""
+	info.Listen = []string{"ipv4://127.0.0.1:4"}
+	info.Metadata.Scope = "internal"
+	c.reloadPeerEndpoint(peer, info)
+	if len(peer.gateways) != 1 || peer.gateways[0].Address != info.Listen[0] || peer.gateways[0].MatchScope != "internal" {
+		t.Fatal("missing listen fallback", peer.gateways)
+	}
 }

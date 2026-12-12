@@ -304,7 +304,11 @@ func (c *ConnectorAtbus) UpdateTopology(t etcdcli.EtcdWatchEvent, p *pb.AtappTop
 	if t == etcdcli.WatchDelete {
 		r.RemovePeer(bt.BusIdType(p.Id))
 	} else {
-		r.UpdatePeer(bt.BusIdType(p.Id), bt.BusIdType(p.UpstreamId), &bt.TopologyData{Pid: p.Pid, Hostname: p.Hostname, Labels: maps.Clone(p.GetData().GetLabel())})
+		var data *bt.TopologyData
+		if p.Data != nil {
+			data = &bt.TopologyData{Pid: p.Pid, Hostname: p.Hostname, Labels: maps.Clone(p.Data.Label)}
+		}
+		r.UpdatePeer(bt.BusIdType(p.Id), bt.BusIdType(p.UpstreamId), data)
 	}
 	c.updateRouteTopology(p.Id, t == etcdcli.WatchDelete)
 }
@@ -358,7 +362,7 @@ func (c *ConnectorAtbus) endpointAvailable(id bt.BusIdType) bool {
 	return true
 }
 
-func (c *ConnectorAtbus) maybeMarkWaitingDiscoveryLocked(id uint64) {
+func (c *ConnectorAtbus) maybeMarkWaitingDiscoveryLocked(id uint64, route *busRoute) {
 	if c.node == nil || id == 0 {
 		return
 	}
@@ -373,16 +377,9 @@ func (c *ConnectorAtbus) maybeMarkWaitingDiscoveryLocked(id uint64) {
 		bt.TopologyRelationType_TransitiveDownstream:
 		return
 	}
-	for h, r := range c.routes {
-		if h.TargetID != id {
-			continue
-		}
-		if r.proxy != 0 || r.dial == nil || r.dial.id != id {
-			continue
-		}
-		if c.routeDiscovery(r, id) == nil {
-			r.dial.waiting = true
-		}
+	// A physical proxy can outlive all direct application routes to its ID.
+	if d := c.dials[id]; d != nil && c.routeDiscovery(route, id) == nil {
+		d.waiting = true
 	}
 }
 
@@ -405,7 +402,7 @@ func (c *ConnectorAtbus) updateRouteTopology(id uint64, removed bool) {
 			if !removed && c.node != nil {
 				c.connect(h, route, now)
 				if route.lostUntil.IsZero() {
-					c.maybeMarkWaitingDiscoveryLocked(id)
+					c.maybeMarkWaitingDiscoveryLocked(id, route)
 				}
 			}
 		}
@@ -551,6 +548,13 @@ func (c *ConnectorAtbus) connect(h *ConnectionHandle, r *busRoute, now time.Time
 			return c.via(h, r, nextHop.GetBusId(), false, now)
 		}
 	case bt.TopologyRelationType_SameUpstreamPeer, bt.TopologyRelationType_OtherUpstreamPeer, bt.TopologyRelationType_Invalid:
+		// A new intermediate peer does not invalidate a connected ancestor.
+		if r.proxy != 0 && c.endpointAvailable(bt.BusIdType(r.proxy)) {
+			rel, _ := n.GetTopologyRegistry().GetRelation(bt.BusIdType(r.proxy), id)
+			if rel == bt.TopologyRelationType_ImmediateDownstream || rel == bt.TopologyRelationType_TransitiveDownstream {
+				return c.via(h, r, bt.BusIdType(r.proxy), false, now)
+			}
+		}
 		if rule.GetAllowDirectConnection() && (!rule.GetRequireSameUpstream() || relation == bt.TopologyRelationType_SameUpstreamPeer) {
 			reg := n.GetTopologyRegistry()
 			p := reg.GetPeer(id)
@@ -789,7 +793,7 @@ func (c *ConnectorAtbus) OnDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *etcdc
 				r.discovery = nil
 			}
 		}
-		c.maybeMarkWaitingDiscoveryLocked(id)
+		c.maybeMarkWaitingDiscoveryLocked(id, nil)
 		c.mu.Unlock()
 	}
 }
@@ -844,7 +848,7 @@ func (c *ConnectorAtbus) reloadPeerEndpoint(ep bt.Endpoint, info *pb.AtappDiscov
 	keys := c.conf.GetBus().GetInheritedLabels()
 	gateways := busGateways(info.Gateways, keys)
 	meta := info.Metadata
-	if len(info.Gateways) == 0 {
+	if len(gateways) == 0 {
 		for _, addr := range info.Listen {
 			if addr == "" {
 				continue
@@ -1063,15 +1067,10 @@ func (c *ConnectorAtbus) setHandleReadyByBusID(id uint64, ready bool) {
 		if ready {
 			d.tries = 0
 			d.next = time.Time{}
+			d.waiting = false
 		} else {
 			d.retry(c.now(), c.conf.GetBus(), func() {
-				for h, r := range c.routes {
-					if r.dial == d && r.proxy == 0 && h.TargetID == id {
-						if c.routeDiscovery(r, id) == nil {
-							d.waiting = true
-						}
-					}
-				}
+				c.maybeMarkWaitingDiscoveryLocked(id, nil)
 			})
 		}
 	}

@@ -186,6 +186,24 @@ func NewEndpoint(timeout time.Duration, maxBytes, maxCount uint64, response func
 	}
 	return e
 }
+
+// ReloadLimits applies limits to future sends and returns the GC delay without moving existing deadlines.
+func (e *Endpoint) ReloadLimits(cfg *pb.AtappConfigure) time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.maxBytes, e.maxCount = cfg.GetBus().GetSendBufferSize(), cfg.GetBus().GetSendBufferNumber()
+	e.timeout = cfg.GetTimer().GetMessageTimeout().AsDuration()
+	if e.timeout <= 0 {
+		e.timeout = 5 * time.Second
+	}
+	gc := cfg.GetTimer().GetEndpointGcTimeout()
+	e.gcTimeout = gc.AsDuration()
+	if gc == nil || e.gcTimeout < 0 {
+		e.gcTimeout = 60 * time.Second
+	}
+	return e.gcTimeout
+}
+
 func (e *Endpoint) AddConnectionHandle(h *ConnectionHandle) {
 	if h == nil || h.Connector == nil {
 		return

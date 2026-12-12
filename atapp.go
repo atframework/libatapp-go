@@ -601,7 +601,7 @@ func (app *AppInstance) Init(arguments []string) (initErr error) {
 		return err
 	}
 
-	app.transport.loop.SetBufferLimits(app.config.ConfigPb.GetBus().GetSendBufferNumber(), app.config.ConfigPb.GetBus().GetSendBufferSize())
+	app.transport.reloadLimits(app.config.ConfigPb)
 	app.transport.bus.SetLogger(app.GetDefaultLogger())
 	if err := app.transport.bus.StartWithListener(app.appContext, app.GetId(), app.config.ConfigPb, app.listen); err != nil {
 		return fmt.Errorf("start atbus: %w", err)
@@ -1000,7 +1000,7 @@ func (app *AppInstance) Reload() error {
 	if err := app.transport.bus.Reload(app.config.ConfigPb); err != nil {
 		return err
 	}
-	app.transport.loop.SetBufferLimits(app.config.ConfigPb.GetBus().GetSendBufferNumber(), app.config.ConfigPb.GetBus().GetSendBufferSize())
+	app.transport.reloadLimits(app.config.ConfigPb)
 	app.discovery.SetMaybeUpdateKeepaliveTopologyValue()
 	app.discovery.SetMaybeUpdateKeepaliveDiscoveryValue()
 	var reloadErr error

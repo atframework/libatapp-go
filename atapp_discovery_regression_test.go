@@ -23,6 +23,23 @@ func newDiscoveryRegressionNode(id uint64, name string) *etcdcli.EtcdDiscoveryNo
 	return n
 }
 
+func TestDiscoveryPutUsesNameOnlyWithoutID(t *testing.T) {
+	// A replacement can reuse a name while the original ID still has a live handle.
+	app := newDiscoveryRegressionApp(7, "local")
+	defer app.closeTransport()
+	old := newDiscoveryRegressionNode(42, "shared")
+	ep := app.MutableEndpoint(old)
+	app.handleDiscoveryEvent(etcdcli.WatchPut, newDiscoveryRegressionNode(43, "shared"))
+	if ep.GetDiscovery() != old {
+		t.Fatal("PUT changed an endpoint with a different ID")
+	}
+	byName := newDiscoveryRegressionNode(0, "shared")
+	app.handleDiscoveryEvent(etcdcli.WatchPut, byName)
+	if ep.GetDiscovery() != byName {
+		t.Fatal("name-only PUT did not update the endpoint")
+	}
+}
+
 func TestDiscoveryDeleteRemovesDistinctIDAndNameEndpoints(t *testing.T) {
 	// A delete can race with index updates: its ID and name may still refer to two stale endpoint objects.
 	app := newDiscoveryRegressionApp(7, "local")
@@ -36,7 +53,15 @@ func TestDiscoveryDeleteRemovesDistinctIDAndNameEndpoints(t *testing.T) {
 	app.transport.names["old"] = byID
 	app.transport.names["shared"] = byName
 
-	app.handleDiscoveryEvent(etcdcli.WatchDelete, changed)
+	// The watcher reports the original key, while the notification prefers the cached name match.
+	app.GetGlobalDiscovery().AddNode(newDiscoveryRegressionNode(42, "old"))
+	app.GetGlobalDiscovery().AddNode(newDiscoveryRegressionNode(43, "shared"))
+	watch, release := app.discovery.CreateDiscoveryWatcherCallbackListWrapper(nil)
+	defer release()
+	watch(etcdcli.WatchResponse{Events: []etcdcli.WatchEvent{{
+		Type: etcdcli.WatchDelete, KV: etcdcli.EtcdKeyValue{Key: []byte("/by_id/shared-42")},
+	}}})
+	app.discovery.Tick(t.Context())
 
 	if len(app.transport.ids) != 0 || len(app.transport.names) != 0 {
 		t.Fatal("delete retained stale endpoint indexes", app.transport.ids, app.transport.names)
@@ -47,6 +72,16 @@ func TestDiscoveryDeleteRemovesDistinctIDAndNameEndpoints(t *testing.T) {
 		}
 	}
 	app.closeTransport()
+}
+
+func TestGetAddressTypeForMemoryChannels(t *testing.T) {
+	// Routing can classify a remote advertisement even when local listening is unsupported.
+	app := newDiscoveryRegressionApp(7, "local")
+	defer app.closeTransport()
+	local := connectors.AddressSimplex | connectors.AddressLocalHost
+	if app.GetAddressType("mem://1") != local|connectors.AddressLocalProcess || app.GetAddressType("shm://1") != local {
+		t.Fatal("incorrect memory channel flags")
+	}
 }
 
 func TestLocalForwardResponseIncludesSourceAndRemote(t *testing.T) {

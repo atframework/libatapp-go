@@ -152,6 +152,58 @@ func TestTopologyUnknownHandleExpires(t *testing.T) {
 	c.Close()
 }
 
+func TestTopologyUpdateWithoutDataPreservesLabels(t *testing.T) {
+	// An upstream-only update must preserve the last policy data. Explicit empty data clears it.
+	c := ConnectorAtbus{node: newRegressionNode(t, 1)}
+	defer c.Close()
+	r := c.node.GetTopologyRegistry()
+	r.UpdatePeer(2, 0, &bt.TopologyData{Labels: map[string]string{"zone": "a"}})
+	p := &pb.AtappTopologyInfo{Id: 2, UpstreamId: 1}
+	c.UpdateTopology(etcdcli.WatchPut, p)
+	if peer := r.GetPeer(2); peer.GetUpstream().GetBusId() != 1 || peer.GetTopologyData().Labels["zone"] != "a" {
+		t.Fatal("missing data erased peer labels")
+	}
+	p.Data = &pb.AtbusTopologyData{}
+	c.UpdateTopology(etcdcli.WatchPut, p)
+	if len(r.GetPeer(2).GetTopologyData().Labels) != 0 {
+		t.Fatal("explicit empty data retained labels")
+	}
+}
+
+func TestTopologyKeepsProxyInNewUpstreamPath(t *testing.T) {
+	// Inserting peer 3 between target 4 and its connected proxy 2 keeps the working path.
+	node := regressionNode{Node: newRegressionNode(t, 1), available: map[bt.BusIdType]bool{2: true}}
+	c := ConnectorAtbus{node: node, conf: directConnectRule(), routes: map[*ConnectionHandle]*busRoute{}, dials: map[uint64]*busDial{}}
+	defer c.Close()
+	r := node.GetTopologyRegistry()
+	r.UpdatePeer(3, 2, nil)
+	r.UpdatePeer(4, 2, nil)
+	h := NewConnectionHandle(&c, 4)
+	n := newRegressionDiscovery(4, "remote", "ipv4://127.0.0.1:1234")
+	if code, ok := c.OnStartConnect(n, nil, "", h); code != OK || !ok || !h.IsReady() || c.GetConnectionHandleProxyBusID(4) != 2 {
+		t.Fatal("initial proxy unavailable", code)
+	}
+	c.UpdateTopology(etcdcli.WatchPut, &pb.AtappTopologyInfo{Id: 4, UpstreamId: 3})
+	c.Process(time.Now())
+	if !h.IsReady() || c.GetConnectionHandleProxyBusID(4) != 2 {
+		t.Fatal("lost the connected ancestor", c.GetConnectionHandleDebugInfo(4))
+	}
+
+	// A proxy may have dependent routes without an application endpoint of its own.
+	proxy := newRegressionDiscovery(2, "remote")
+	node.available[2] = false
+	h.SetUnready()
+	c.OnDiscoveryEvent(etcdcli.WatchDelete, proxy)
+	if c.GetConnectionHandleDebugInfo(2).Flags&HandleFlagWaitingDiscovery == 0 {
+		t.Fatal("unavailable proxy did not wait for discovery")
+	}
+	node.available[2] = true
+	c.OnDiscoveryEvent(etcdcli.WatchPut, proxy)
+	if c.GetConnectionHandleDebugInfo(2).Flags&HandleFlagWaitingDiscovery != 0 || !h.IsReady() {
+		t.Fatal("proxy did not resume")
+	}
+}
+
 func TestSelfTopologyDeleteIsIgnored(t *testing.T) {
 	// A stale watcher DELETE for self must not detach the local topology root.
 	real := newRegressionNode(t, 1)

@@ -58,6 +58,10 @@ func (app *AppInstance) GetAddressType(addr string) connectors.AddressType {
 	})
 	t.mu.RUnlock()
 	if c == nil {
+		// Classify simplex advertisements without registering unsupported listeners.
+		if flags := t.bus.GetAddressType(addr); flags&connectors.AddressSimplex != 0 {
+			return flags
+		}
 		return 0
 	}
 	return c.GetAddressType(addr)

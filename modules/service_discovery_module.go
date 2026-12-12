@@ -512,7 +512,7 @@ func (m *ServiceDiscoveryModule) apply(f watchFrame) {
 		}
 	}
 	for n := range oldNodes {
-		m.removeNode(n)
+		m.applyNode(f.source.id, etcdcli.WatchDelete, n.GetDiscoveryInfo(), n.GetVersion(), n, n)
 	}
 	for id, version := range oldTopology {
 		m.applyTopology(f.source.id, etcdcli.WatchDelete, &pb.AtappTopologyInfo{Id: id}, version)
@@ -541,6 +541,18 @@ func (m *ServiceDiscoveryModule) applyNode(origin uint64, t etcdcli.EtcdWatchEve
 			notify = byID
 		}
 		if notify != nil {
+			// The original DELETE key can match two endpoints even though observers receive one cached node.
+			if app, ok := m.owner.(interface {
+				RemoveEndpointByID(uint64)
+				RemoveEndpointByName(string)
+			}); ok {
+				if info.Id != 0 {
+					app.RemoveEndpointByID(info.Id)
+				}
+				if info.Name != "" {
+					app.RemoveEndpointByName(info.Name)
+				}
+			}
 			m.notifyDiscovery(t, notify)
 		}
 		return
@@ -584,10 +596,6 @@ func (m *ServiceDiscoveryModule) notifyDiscovery(t etcdcli.EtcdWatchEvent, n *et
 	if fn != nil {
 		fn(t, n)
 	}
-}
-func (m *ServiceDiscoveryModule) removeNode(n *etcdcli.EtcdDiscoveryNode) {
-	m.nodes.RemoveNode(n)
-	m.notifyDiscovery(etcdcli.WatchDelete, n)
 }
 func (m *ServiceDiscoveryModule) applyTopology(origin uint64, t etcdcli.EtcdWatchEvent, info *pb.AtappTopologyInfo, version etcdcli.EtcdDataVersion) {
 	if info.Id == 0 {
