@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
+	"github.com/zeebo/xxh3"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -113,30 +114,48 @@ func (n *EtcdDiscoveryNode) GetContextAddr() uint64 {
 func (n *EtcdDiscoveryNode) GetIngressSize() int {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	if len(n.info.GetGateways()) > 0 {
-		return len(n.info.Gateways)
-	}
-	return len(n.info.GetListen())
+	return ingressSize(n.info)
 }
 func (n *EtcdDiscoveryNode) ResetIngressIndex() { n.mu.Lock(); n.ingress = 0; n.mu.Unlock() }
 func (n *EtcdDiscoveryNode) NextIngressGateway() *pb.AtappGateway {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if gateways := n.info.GetGateways(); len(gateways) > 0 {
-		n.ingress %= len(gateways)
-		g := gateways[n.ingress]
-		n.ingress++
-		return g.Clone()
+	size := ingressSize(n.info)
+	if size == 0 {
+		return &pb.AtappGateway{}
 	}
-	g := &pb.AtappGateway{}
-	if listen := n.info.GetListen(); len(listen) > 0 {
-		n.ingress %= len(listen)
-		g.Address = listen[n.ingress]
-		n.ingress++
-		g.MatchScope = n.info.Metadata.GetScope()
-		if ns := n.info.Metadata.GetNamespaceName(); ns != "" {
-			g.MatchNamespaces = []string{ns}
+	n.ingress %= size
+	g := ingressGateway(n.info, n.ingress)
+	n.ingress++
+	return g
+}
+
+// IngressGateways iterates one discovery revision without sharing the public cursor.
+func (n *EtcdDiscoveryNode) IngressGateways(yield func(*pb.AtappGateway) bool) {
+	n.mu.RLock()
+	info := n.info
+	n.mu.RUnlock()
+	for i := range ingressSize(info) {
+		if !yield(ingressGateway(info, i)) {
+			return
 		}
+	}
+}
+
+func ingressSize(info *pb.AtappDiscovery) int {
+	if size := len(info.GetGateways()); size != 0 {
+		return size
+	}
+	return len(info.GetListen())
+}
+
+func ingressGateway(info *pb.AtappDiscovery, i int) *pb.AtappGateway {
+	if len(info.Gateways) > 0 {
+		return info.Gateways[i].Clone()
+	}
+	g := &pb.AtappGateway{Address: info.Listen[i], MatchScope: info.Metadata.GetScope()}
+	if ns := info.Metadata.GetNamespaceName(); ns != "" {
+		g.MatchNamespaces = []string{ns}
 	}
 	return g
 }
@@ -195,9 +214,12 @@ type EtcdDiscoverySet struct {
 	indexes map[string]*discoveryIndex
 }
 
+// HashSeed is libatapp's default LIBATAPP_MACRO_HASH_MAGIC_NUMBER.
+const HashSeed = 0x01000193
+
 func hash(data []byte, seed uint32) [2]uint64 {
-	a, b := MurmurHash3X64_128(data, seed)
-	return [2]uint64{a, b}
+	h := xxh3.Hash128Seed(data, uint64(seed))
+	return [2]uint64{h.Hi, h.Lo}
 }
 func hashCompare(a, b [2]uint64) int {
 	if c := cmp.Compare(a[0], b[0]); c != 0 {
@@ -321,9 +343,7 @@ func (s *EtcdDiscoverySet) index(rule *pb.AtappMetadata) *discoveryIndex {
 	if s.indexes == nil {
 		s.indexes = make(map[string]*discoveryIndex)
 	}
-	if len(idx.nodes) > 0 || key == "" {
-		s.indexes[key] = idx
-	}
+	s.indexes[key] = idx
 	return idx
 }
 func (s *EtcdDiscoverySet) GetSortedNodes(rule *pb.AtappMetadata) []*EtcdDiscoveryNode {
@@ -398,6 +418,7 @@ func (s *EtcdDiscoverySet) LowerBoundNodeHashByConsistentHash(out []NodeHash, ke
 	start := sort.Search(len(ring), func(i int) bool { return hashCompare(ring[i].HashCode, key.HashCode) >= 0 })
 	var seen map[*EtcdDiscoveryNode]bool
 	if mode&SearchUniqueNode != 0 {
+		out = out[:min(len(out), len(idx.nodes))]
 		seen = make(map[*EtcdDiscoveryNode]bool)
 	}
 	count := 0

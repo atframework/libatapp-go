@@ -5,9 +5,6 @@ import (
 	"math/bits"
 )
 
-// HashSeed is libatapp's default LIBATAPP_MACRO_HASH_MAGIC_NUMBER.
-const HashSeed = 0x01000193
-
 // MurmurHash3X64_128 returns the two words in the same order as atframe_utils.
 func MurmurHash3X64_128(data []byte, seed uint32) (uint64, uint64) {
 	const c1 uint64 = 0x87c37b91114253d5

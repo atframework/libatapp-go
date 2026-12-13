@@ -7,31 +7,32 @@ import (
 	"strconv"
 
 	"github.com/atframework/libatapp-go/connectors"
+	types "github.com/atframework/libatapp-go/types"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // Registry commands only access discovery state. Node callbacks run inside libatbus Proc.
 func (app *AppInstance) discoveryCommand(argv []string) ([]string, connectors.Code) {
 	if len(argv) == 0 {
-		return nil, connectors.Code(-1801)
+		return nil, types.EN_ATAPP_ERR_COMMAND_IS_NULL
 	}
 	m := app.discovery
 	switch argv[0] {
 	case "enable-discovery":
 		if m.IsDiscoveryEnabled() {
-			return []string{"Service discovery context is already enabled, skip command."}, 0
+			return []string{"Service discovery context is already enabled, skip command."}, connectors.OK
 		}
 		m.EnableDiscovery()
 		if !m.IsDiscoveryEnabled() {
-			return []string{"Service discovery context can not be enabled, maybe need configure etcd.hosts."}, 0
+			return []string{"Service discovery context can not be enabled, maybe need configure etcd.hosts."}, connectors.OK
 		}
-		return []string{"Service discovery context is enabled now."}, 0
+		return []string{"Service discovery context is enabled now."}, connectors.OK
 	case "disable-discovery":
 		if !m.IsDiscoveryEnabled() {
-			return []string{"Service discovery context is already disabled, skip command."}, 0
+			return []string{"Service discovery context is already disabled, skip command."}, connectors.OK
 		}
 		m.DisableDiscovery()
-		return []string{"Service discovery context is disabled now."}, 0
+		return []string{"Service discovery context is disabled now."}, connectors.OK
 	case "list-discovery":
 		nodes := m.GetGlobalDiscovery().GetSortedNodes(nil)
 		var start, end uint64
@@ -49,7 +50,7 @@ func (app *AppInstance) discoveryCommand(argv []string) ([]string, connectors.Co
 			n := nodes[i]
 			data, err := (protojson.MarshalOptions{UseProtoNames: true}).Marshal(n.GetDiscoveryInfo())
 			if err != nil {
-				return nil, connectors.Code(-1)
+				return nil, connectors.InvalidParams
 			}
 			h := n.GetNameHash()
 			status := "OFF"
@@ -58,18 +59,18 @@ func (app *AppInstance) discoveryCommand(argv []string) ([]string, connectors.Co
 			}
 			out = append(out, fmt.Sprintf("node -> private data: %#x, destroy event: %s, hash: %016x%016x, %s", n.GetPrivateDataUPtr(), status, h[0], h[1], data))
 		}
-		return out, 0
+		return out, connectors.OK
 	case "stop":
 		app.upgradeMode.Store(slices.Contains(argv[1:], "--upgrade"))
 		_ = app.Stop()
-		return nil, 0
+		return nil, connectors.OK
 	case "reload":
 		app.upgradeMode.Store(slices.Contains(argv[1:], "--upgrade"))
 		app.reloadRequested.Store(true)
-		return nil, 0
+		return nil, connectors.OK
 	default:
 		if app.commandManager == nil {
-			return nil, connectors.Code(-1)
+			return nil, connectors.InvalidParams
 		}
 		lines, err := app.commandManager.ExecuteCommandWithResponse(app, argv[0], argv[1:])
 		if err == nil {
@@ -79,6 +80,6 @@ func (app *AppInstance) discoveryCommand(argv []string) ([]string, connectors.Co
 		if errors.As(err, &code) {
 			return lines, code
 		}
-		return lines, connectors.Code(-1)
+		return lines, connectors.InvalidParams
 	}
 }

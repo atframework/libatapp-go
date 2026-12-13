@@ -55,7 +55,7 @@ func (app *AppInstance) GetBusNode() bus.Node {
 	return app.transport.bus.GetBusNode()
 }
 
-// Tick executes one deterministic tick cycle (transport, custom timers, modules, and stop state).
+// Tick runs modules, transport, custom timers and the stop state in order.
 func (app *AppInstance) Tick() error {
 	if !app.IsInited() && !app.CheckFlag(libatapp_types.AppFlagInitializing) {
 		return libatapp_types.EN_ATAPP_ERR_NOT_INITED
@@ -197,12 +197,11 @@ func (app *AppInstance) RunNoblock(maxEventCount ...uint64) (int, error) {
 			total++
 		default:
 		}
-		events := app.processTransportCount()
-		timers := app.processCustomTimers(app.GetSysNow())
-		if err := app.tick(); err != nil {
+		events, err := app.tickEvents()
+		if err != nil {
 			return int(total), err
 		}
-		step := uint64(events + timers)
+		step := uint64(events)
 		if err := app.advanceStopState(); err != nil {
 			return int(total + step), err
 		}

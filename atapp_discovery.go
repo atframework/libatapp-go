@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/atframework/libatapp-go/connectors"
 	"github.com/atframework/libatapp-go/etcdcli"
@@ -16,15 +17,22 @@ import (
 )
 
 type appTransport struct {
+	processing atomic.Bool
 	mu         sync.RWMutex
 	protocols  map[string]connectors.Connector
 	registered []connectors.Connector
 	waker      *connectors.EndpointWaker
 	ids        map[uint64]*connectors.Endpoint
 	names      map[string]*connectors.Endpoint
+	keys       map[*connectors.Endpoint][]endpointKey
 	bus        connectors.ConnectorAtbus
 	loop       connectors.ConnectorLoopback
 	closed     bool
+}
+
+type endpointKey struct {
+	id   uint64
+	name string
 }
 
 func NewAppInstance() *AppInstance { return CreateAppInstance() }
@@ -53,7 +61,7 @@ func (app *AppInstance) listen(addr string) connectors.Code {
 	listener, ok := t.protocols[strings.ToLower(scheme)].(interface{ OnStartListen(string) connectors.Code })
 	t.mu.RUnlock()
 	if !ok {
-		return connectors.Code(-105)
+		return connectors.ChannelNotSupported
 	}
 	return listener.OnStartListen(addr)
 }
@@ -86,6 +94,7 @@ func (app *AppInstance) setupTransport() {
 	t.protocols = make(map[string]connectors.Connector)
 	t.ids = make(map[uint64]*connectors.Endpoint)
 	t.names = make(map[string]*connectors.Endpoint)
+	t.keys = make(map[*connectors.Endpoint][]endpointKey)
 	app.AddConnector(&t.loop)
 	app.AddConnector(&t.bus)
 	t.bus.SetNowFunc(app.GetSysNow)
@@ -103,10 +112,8 @@ func (app *AppInstance) handleDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *et
 	if n == nil {
 		return
 	}
-	info := n.GetDiscoveryInfo()
-	if info == nil {
-		return
-	}
+	var info pb.AtappDiscovery
+	n.CopyKeyTo(&info)
 	t := &app.transport
 	t.mu.RLock()
 	registered := slices.Clone(t.registered)
@@ -155,39 +162,34 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 	if app.IsClosing() || n == nil {
 		return nil
 	}
-	info := n.GetDiscoveryInfo()
-	if info == nil {
-		return nil
-	}
+	var info pb.AtappDiscovery
+	n.CopyKeyTo(&info)
 	t := &app.transport
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		return nil
 	}
-	e := t.ids[info.Id]
+	cached := t.ids[info.Id]
 	var displaced *connectors.Endpoint
-	if named := t.names[info.Name]; named != nil && named != e {
-		displaced, e = e, named
+	if named := t.names[info.Name]; named != nil && named != cached {
+		displaced, cached = cached, named
 	}
-	if e != nil {
+	if cached != nil {
 		if displaced != nil {
 			t.forgetEndpoint(displaced)
 		}
-		if info.Id != 0 {
-			t.ids[info.Id] = e
-		}
-		if info.Name != "" {
-			t.names[info.Name] = e
-		}
-		e.UpdateDiscovery(n)
+		t.indexEndpoint(cached, info.Id, info.Name)
+		cached.StageDiscovery(n)
 		t.mu.Unlock()
+		cached.FlushDiscovery()
 		if displaced != nil {
 			displaced.Reset()
 		}
-		return e
+		return cached
 	}
 	cfg := app.runtimeConfig().pb
+	var e *connectors.Endpoint
 	e = connectors.NewEndpoint(0, 0, 0, func(m Message, c connectors.Code) {
 		m.DirectSourceID = app.GetId()
 		m.SourceId = e.GetID()
@@ -197,25 +199,21 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 	e.SetOnUpdateDiscovery(func(dn *etcdcli.EtcdDiscoveryNode) {
 		t.bus.ReloadEndpointDiscovery(dn)
 	})
-	e.UpdateDiscovery(n)
+	e.StageDiscovery(n)
 	gc := e.ReloadLimits(cfg)
 	e.SetGCTimepoint(app.GetSysNow().Add(gc))
-	if info.Id != 0 {
-		t.ids[info.Id] = e
-	}
-	if info.Name != "" {
-		t.names[info.Name] = e
-	}
+	t.indexEndpoint(e, info.Id, info.Name)
 	t.mu.Unlock()
+	e.FlushDiscovery()
 	if (info.Id == 0 || info.Id == app.GetId()) && (info.Name == "" || info.Name == app.GetAppName()) {
 		h := connectors.NewConnectionHandle(&t.loop, info.Id)
-		h.SetReady(true)
-		e.AddConnectionHandle(h)
+		if code, accepted := t.loop.OnStartConnect(n, e, "loopback://"+app.GetAppName(), h); code == connectors.OK && accepted {
+			e.AddConnectionHandle(h)
+		}
 		return e
 	}
-	n.ResetIngressIndex()
-	for range n.GetIngressSize() {
-		g := n.NextIngressGateway()
+	triedAtbus := false
+	for g := range n.IngressGateways {
 		if !connectors.MatchGateway(g, app.runtimeConfig().host, cfg.GetMetadata()) {
 			continue
 		}
@@ -226,8 +224,15 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 		if c == nil {
 			continue
 		}
+		// Atbus evaluates all ingress addresses while resolving the topology.
+		if c == &t.bus && info.Id != 0 {
+			if triedAtbus {
+				continue
+			}
+			triedAtbus = true
+		}
 		h := connectors.NewConnectionHandle(c, info.Id)
-		if code, accepted := c.OnStartConnect(n, e, g.Address, h); code == 0 && accepted {
+		if code, accepted := c.OnStartConnect(n, e, g.Address, h); code == connectors.OK && accepted {
 			e.AddConnectionHandle(h)
 			break
 		}
@@ -239,11 +244,11 @@ func (app *AppInstance) SendMessageToNode(n *etcdcli.EtcdDiscoveryNode, msg *Mes
 		return connectors.NotInitialized
 	}
 	if n == nil {
-		return connectors.Code(-1)
+		return connectors.InvalidParams
 	}
 	e := app.MutableEndpoint(n)
 	if e == nil {
-		return connectors.Closing
+		return connectors.NodeNotFound
 	}
 	return e.PushForwardMessage(msg, app.GetSysNow()).Err()
 }
@@ -260,7 +265,7 @@ func (app *AppInstance) SendMessageByIDWithOptions(id uint64, msg *Message) erro
 		return connectors.NotInitialized
 	}
 	if msg == nil {
-		return connectors.Code(-1)
+		return connectors.InvalidParams
 	}
 	if e := app.GetEndpointByID(id); e != nil {
 		return e.PushForwardMessage(msg, app.GetSysNow()).Err()
@@ -284,7 +289,7 @@ func (app *AppInstance) SendMessageByNameWithOptions(name string, msg *Message) 
 		return connectors.NotInitialized
 	}
 	if msg == nil {
-		return connectors.Code(-1)
+		return connectors.InvalidParams
 	}
 	if e := app.GetEndpointByName(name); e != nil {
 		return e.PushForwardMessage(msg, app.GetSysNow()).Err()
@@ -302,6 +307,9 @@ func (app *AppInstance) dispatchTransport(e connectors.BusEvent) int32 {
 	if e.EndpointEvent != "" {
 		var ret int32
 		switch e.EndpointEvent {
+		case "app_shutdown":
+			_ = app.Stop()
+			return 0
 		case "app_connected":
 			if fn := app.GetEvtOnAppConnected(); fn != nil {
 				ret = fn(app, e.BusEndpoint, int32(e.Result))
@@ -354,11 +362,21 @@ func (app *AppInstance) processTransport() {
 }
 func (app *AppInstance) processTransportCount() int {
 	t := &app.transport
+	if !t.processing.CompareAndSwap(false, true) {
+		return 0
+	}
+	defer t.processing.Store(false)
 	now := app.GetSysNow()
 	count := 0
-	for _, ev := range t.bus.Process(now) {
+	if node := t.bus.GetBusNode(); node != nil {
+		processed, _ := node.Proc(now)
+		count = int(processed)
+	}
+	events := t.bus.DrainEvents(now)
+	// Bus I/O and the callbacks it produced can describe the same event.
+	count = max(count, len(events))
+	for _, ev := range events {
 		app.dispatchTransport(ev)
-		count++
 	}
 	if t.bus.TakeTopologyChanged() {
 		app.discovery.SetMaybeUpdateKeepaliveTopologyValue()
@@ -383,11 +401,7 @@ func (t *appTransport) reloadLimits(cfg *pb.AtappConfigure) {
 	t.loop.SetBufferLimits(cfg.GetBus().GetSendBufferNumber(), cfg.GetBus().GetSendBufferSize())
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	for _, e := range t.ids {
-		e.ReloadLimits(cfg)
-	}
-	for _, e := range t.names {
-		// Both indexes can reference the same endpoint. ReloadLimits is idempotent.
+	for e := range t.keys {
 		e.ReloadLimits(cfg)
 	}
 }
@@ -396,16 +410,14 @@ func (app *AppInstance) closeTransport() {
 	t := &app.transport
 	t.mu.Lock()
 	t.closed = true
-	ids, names, registered := t.ids, t.names, t.registered
+	endpoints, registered := t.keys, t.registered
 	t.registered = nil
 	t.protocols = nil
 	t.ids = nil
 	t.names = nil
+	t.keys = nil
 	t.mu.Unlock()
-	for _, e := range ids {
-		e.Reset()
-	}
-	for _, e := range names {
+	for e := range endpoints {
 		e.Reset()
 	}
 	for _, c := range registered {
@@ -431,17 +443,32 @@ func (app *AppInstance) RemoveEndpoint(ep *connectors.Endpoint) {
 	ep.Reset()
 }
 
+// Discovery can change in place, so retain the keys used when publishing the endpoint.
+func (t *appTransport) indexEndpoint(ep *connectors.Endpoint, id uint64, name string) {
+	var added endpointKey
+	if id != 0 && t.ids[id] != ep {
+		t.ids[id] = ep
+		added.id = id
+	}
+	if name != "" && t.names[name] != ep {
+		t.names[name] = ep
+		added.name = name
+	}
+	if added != (endpointKey{}) {
+		t.keys[ep] = append(t.keys[ep], added)
+	}
+}
+
 func (t *appTransport) forgetEndpoint(ep *connectors.Endpoint) {
-	for id, e := range t.ids {
-		if e == ep {
-			delete(t.ids, id)
+	for _, key := range t.keys[ep] {
+		if t.ids[key.id] == ep {
+			delete(t.ids, key.id)
+		}
+		if t.names[key.name] == ep {
+			delete(t.names, key.name)
 		}
 	}
-	for name, e := range t.names {
-		if e == ep {
-			delete(t.names, name)
-		}
-	}
+	delete(t.keys, ep)
 }
 
 func statefulPodIndex(podName string) int32 {

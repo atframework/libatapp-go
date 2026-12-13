@@ -1,8 +1,7 @@
 package libatapp
 
 import (
-	"cmp"
-	"slices"
+	"container/heap"
 	"time"
 
 	libatapp_types "github.com/atframework/libatapp-go/types"
@@ -12,9 +11,37 @@ import (
 type AppTimerHandle = libatapp_types.AppTimerHandle
 
 type appCustomTimer struct {
+	handle   AppTimerHandle
+	index    int
 	deadline time.Time
 	callback func()
 	timer    *time.Timer
+}
+
+type customTimerHeap []*appCustomTimer
+
+func (q customTimerHeap) Len() int { return len(q) }
+func (q customTimerHeap) Less(i, j int) bool {
+	if q[i].deadline.Equal(q[j].deadline) {
+		return q[i].handle < q[j].handle
+	}
+	return q[i].deadline.Before(q[j].deadline)
+}
+func (q customTimerHeap) Swap(i, j int) {
+	q[i], q[j] = q[j], q[i]
+	q[i].index, q[j].index = i, j
+}
+func (q *customTimerHeap) Push(v any) {
+	entry := v.(*appCustomTimer)
+	entry.index = len(*q)
+	*q = append(*q, entry)
+}
+func (q *customTimerHeap) Pop() any {
+	i := len(*q) - 1
+	entry := (*q)[i]
+	(*q)[i] = nil
+	*q = (*q)[:i]
+	return entry
 }
 
 func (app *AppInstance) signalCustomTimer() {
@@ -44,9 +71,10 @@ func (app *AppInstance) AddCustomTimerAt(deadline time.Time, callback func()) Ap
 		app.nextCustomTimer++
 	}
 	handle := app.nextCustomTimer
-	entry := &appCustomTimer{deadline: deadline, callback: callback}
+	entry := &appCustomTimer{handle: handle, deadline: deadline, callback: callback}
 	entry.timer = time.AfterFunc(max(0, deadline.Sub(app.GetSysNow())), app.signalCustomTimer)
 	app.customTimers[handle] = entry
+	heap.Push(&app.timerQueue, entry)
 	return handle
 }
 
@@ -54,7 +82,10 @@ func (app *AppInstance) AddCustomTimerAt(deadline time.Time, callback func()) Ap
 func (app *AppInstance) RemoveCustomTimer(handle AppTimerHandle) {
 	app.customTimerMu.Lock()
 	entry := app.customTimers[handle]
-	delete(app.customTimers, handle)
+	if entry != nil {
+		heap.Remove(&app.timerQueue, entry.index)
+		delete(app.customTimers, handle)
+	}
 	app.customTimerMu.Unlock()
 	if entry != nil {
 		entry.timer.Stop()
@@ -64,29 +95,16 @@ func (app *AppInstance) RemoveCustomTimer(handle AppTimerHandle) {
 // processCustomTimers runs due callbacks in deadline/registration order on the caller's goroutine.
 func (app *AppInstance) processCustomTimers(now time.Time) int {
 	app.customTimerMu.Lock()
-	type dueTimer struct {
-		handle AppTimerHandle
-		entry  *appCustomTimer
-	}
-	var due []dueTimer
-	for handle, entry := range app.customTimers {
-		if !now.Before(entry.deadline) {
-			due = append(due, dueTimer{handle: handle, entry: entry})
-			delete(app.customTimers, handle)
-		}
+	var due []*appCustomTimer
+	for len(app.timerQueue) > 0 && !app.timerQueue[0].deadline.After(now) {
+		entry := heap.Pop(&app.timerQueue).(*appCustomTimer)
+		delete(app.customTimers, entry.handle)
+		due = append(due, entry)
 	}
 	app.customTimerMu.Unlock()
-	if len(due) == 0 {
-		return 0
-	}
-	slices.SortFunc(due, func(a, b dueTimer) int {
-		if cmp := a.entry.deadline.Compare(b.entry.deadline); cmp != 0 {
-			return cmp
-		}
-		return cmp.Compare(a.handle, b.handle)
-	})
-	for _, item := range due {
-		item.entry.callback()
+	for _, entry := range due {
+		entry.timer.Stop()
+		entry.callback()
 	}
 	return len(due)
 }
@@ -95,13 +113,10 @@ func (app *AppInstance) processCustomTimers(now time.Time) int {
 func (app *AppInstance) GetNextCustomTimerTickTime() time.Time {
 	app.customTimerMu.Lock()
 	defer app.customTimerMu.Unlock()
-	var earliest time.Time
-	for _, entry := range app.customTimers {
-		if earliest.IsZero() || entry.deadline.Before(earliest) {
-			earliest = entry.deadline
-		}
+	if len(app.timerQueue) == 0 {
+		return time.Time{}
 	}
-	return earliest
+	return app.timerQueue[0].deadline
 }
 
 // ProcessCustomTimers executes all custom timers due at GetSysNow().
@@ -112,6 +127,7 @@ func (app *AppInstance) ProcessCustomTimers() int {
 func (app *AppInstance) stopCustomTimers() {
 	app.customTimerMu.Lock()
 	timers := app.customTimers
+	app.timerQueue = nil
 	app.customTimers = make(map[AppTimerHandle]*appCustomTimer)
 	app.customTimerMu.Unlock()
 	for _, entry := range timers {

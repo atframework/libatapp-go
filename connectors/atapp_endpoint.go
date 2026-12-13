@@ -11,18 +11,22 @@ import (
 	"github.com/atframework/libatapp-go/etcdcli"
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
 	types "github.com/atframework/libatapp-go/types"
+	ec "github.com/atframework/libatbus-go/error_code"
 )
 
 type Code = types.ErrorType
 
 const (
-	OK                 Code = types.EN_ATAPP_ERR_SUCCESS
-	BufferLimit        Code = -4
-	Closing            Code = -15
-	NodeNotFound       Code = -65
-	InvalidID          Code = -66
-	NoConnection       Code = -67
-	NodeTimeout        Code = -211
+	OK                  Code = types.EN_ATAPP_ERR_SUCCESS
+	InvalidParams            = Code(ec.EN_ATBUS_ERR_PARAMS)
+	BufferLimit              = Code(ec.EN_ATBUS_ERR_BUFF_LIMIT)
+	Closing                  = Code(ec.EN_ATBUS_ERR_CLOSING)
+	NodeNotFound             = Code(ec.EN_ATBUS_ERR_ATNODE_NOT_FOUND)
+	InvalidID                = Code(ec.EN_ATBUS_ERR_ATNODE_INVALID_ID)
+	NoConnection             = Code(ec.EN_ATBUS_ERR_ATNODE_NO_CONNECTION)
+	ChannelNotSupported      = Code(ec.EN_ATBUS_ERR_CHANNEL_NOT_SUPPORT)
+	NodeTimeout              = Code(ec.EN_ATBUS_ERR_NODE_TIMEOUT)
+
 	NotInitialized     Code = types.EN_ATAPP_ERR_NOT_INITED
 	TopologyUnknown    Code = types.EN_ATAPP_ERR_TOPOLOGY_UNKNOWN
 	DiscoveryNotFound  Code = types.EN_ATAPP_ERR_DISCOVERY_NOT_FOUND
@@ -47,6 +51,7 @@ type Connector interface {
 	OnSendForwardRequest(*ConnectionHandle, *types.Message) Code
 	OnCloseConnection(*ConnectionHandle)
 }
+
 type ConnectionHandle struct {
 	Connector Connector
 	TargetID  uint64
@@ -62,6 +67,7 @@ type ConnectionHandle struct {
 func NewConnectionHandle(c Connector, id uint64) *ConnectionHandle {
 	return &ConnectionHandle{Connector: c, TargetID: id, allocated: true}
 }
+
 func (h *ConnectionHandle) SetOnDestroy(fn func(*ConnectionHandle)) {
 	h.destroyMu.Lock()
 	defer h.destroyMu.Unlock()
@@ -75,7 +81,9 @@ func (h *ConnectionHandle) SetOnDestroy(fn func(*ConnectionHandle)) {
 	}
 	h.onDestroy = fn
 }
+
 func (h *ConnectionHandle) ResetOnDestroy() { h.SetOnDestroy(nil) }
+
 func (h *ConnectionHandle) GetOnDestroy() func(*ConnectionHandle) {
 	h.destroyMu.Lock()
 	defer h.destroyMu.Unlock()
@@ -96,6 +104,7 @@ func (h *ConnectionHandle) Destroy() {
 		fn(h)
 	}
 }
+
 func (h *ConnectionHandle) SetReady(state ...bool) {
 	ready := len(state) == 0 || state[0]
 	if ready && h.closing.Load() {
@@ -107,16 +116,22 @@ func (h *ConnectionHandle) SetReady(state ...bool) {
 		}
 	}
 }
-func (h *ConnectionHandle) IsReady() bool          { return h != nil && !h.closing.Load() && h.ready.Load() }
-func (h *ConnectionHandle) IsClosing() bool        { return h.closing.Load() }
+
+func (h *ConnectionHandle) IsReady() bool { return h != nil && !h.closing.Load() && h.ready.Load() }
+
+func (h *ConnectionHandle) IsClosing() bool { return h.closing.Load() }
+
 func (h *ConnectionHandle) GetEndpoint() *Endpoint { return h.endpoint.Load() }
+
 func (h *ConnectionHandle) GetConnector() Connector {
 	if h.IsClosing() {
 		return nil
 	}
 	return h.Connector
 }
+
 func (h *ConnectionHandle) SetUnready() { h.SetReady(false) }
+
 func (h *ConnectionHandle) Close() {
 	if h.closing.Swap(true) {
 		return
@@ -162,17 +177,20 @@ type pendingMessage struct {
 	msg     types.Message
 	expires time.Time
 }
+
 type Endpoint struct {
 	waker                      *EndpointWaker
 	discovery                  *etcdcli.EtcdDiscoveryNode
 	appliedVersion             etcdcli.EtcdDataVersion
 	appliedInheritedLabelsHash uint64
 	onUpdateDiscovery          func(*etcdcli.EtcdDiscoveryNode)
+	notifyPending, notifying   bool
 	gc, wake                   time.Time
 	mu                         sync.Mutex
 	handles                    []*ConnectionHandle
 	queue                      []pendingMessage
 	bytes, maxBytes, maxCount  uint64
+	retryBytes                 uint64
 	timeout                    time.Duration
 	gcTimeout                  time.Duration
 	closed, sending            bool
@@ -227,6 +245,7 @@ func (e *Endpoint) AddConnectionHandle(h *ConnectionHandle) {
 	e.mu.Unlock()
 	h.Close()
 }
+
 func (e *Endpoint) ready() *ConnectionHandle {
 	for _, h := range e.handles {
 		if h.IsReady() {
@@ -235,11 +254,13 @@ func (e *Endpoint) ready() *ConnectionHandle {
 	}
 	return nil
 }
+
 func (e *Endpoint) GetReadyConnectionHandle() *ConnectionHandle {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.ready()
 }
+
 func cloneMessage(m types.Message) types.Message {
 	m.Data = slices.Clone(m.Data)
 	m.Metadata = maps.Clone(m.Metadata)
@@ -248,11 +269,24 @@ func cloneMessage(m types.Message) types.Message {
 	}
 	return m
 }
-func (e *Endpoint) failed(m types.Message, c Code) {
+
+func (e *Endpoint) failed(h *ConnectionHandle, m types.Message, c Code) {
+	if h != nil {
+		if receiver, ok := h.GetConnector().(interface {
+			OnReceiveForwardResponse(*ConnectionHandle, *types.Message, Code)
+		}); ok {
+			if owner := e.GetOwner(); owner != nil {
+				m.DirectSourceID = owner.GetId()
+			}
+			receiver.OnReceiveForwardResponse(h, &m, c)
+			return
+		}
+	}
 	if e.response != nil {
 		e.response(m, c)
 	}
 }
+
 func (e *Endpoint) PushForwardMessage(msg *types.Message, now time.Time) Code {
 	if msg == nil {
 		return InvalidID
@@ -260,7 +294,7 @@ func (e *Endpoint) PushForwardMessage(msg *types.Message, now time.Time) Code {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
-		e.failed(*msg, Closing)
+		e.failed(nil, *msg, Closing)
 		return Closing
 	}
 	if len(msg.Data) == 0 {
@@ -275,23 +309,27 @@ func (e *Endpoint) PushForwardMessage(msg *types.Message, now time.Time) Code {
 		code := h.Connector.OnSendForwardRequest(h, msg)
 		e.mu.Lock()
 		e.sending = false
+		if len(e.queue) != 0 {
+			// A tick may have consumed the new message's wakeup while sending was true.
+			defer e.reschedule()
+		}
 		if code != InvalidID && code != NoConnection {
 			e.mu.Unlock()
 			if code != OK {
-				e.failed(*msg, code)
+				e.failed(h, *msg, code)
 			}
 			return code
 		}
 		if e.closed {
 			e.mu.Unlock()
-			e.failed(*msg, Closing)
+			e.failed(h, *msg, Closing)
 			return Closing
 		}
 	}
 	size := uint64(len(msg.Data))
-	if e.maxCount > 0 && uint64(len(e.queue)) >= e.maxCount || e.maxBytes > 0 && (size > e.maxBytes || e.bytes > e.maxBytes-size) {
+	if e.maxCount > 0 && uint64(e.pendingCount()) >= e.maxCount || e.maxBytes > 0 && (size > e.maxBytes || e.bytes > e.maxBytes-size) {
 		e.mu.Unlock()
-		e.failed(*msg, BufferLimit)
+		e.failed(h, *msg, BufferLimit)
 		return BufferLimit
 	}
 	item := pendingMessage{cloneMessage(*msg), now.Add(e.timeout)}
@@ -305,6 +343,7 @@ func (e *Endpoint) PushForwardMessage(msg *types.Message, now time.Time) Code {
 	e.reschedule()
 	return OK
 }
+
 func (e *Endpoint) RetryPendingMessages(now time.Time, maxCount int) int {
 	e.mu.Lock()
 	if e.sending || e.closed {
@@ -326,7 +365,8 @@ func (e *Endpoint) RetryPendingMessages(now time.Time, maxCount int) int {
 		}
 		e.queue[0] = pendingMessage{}
 		e.queue = e.queue[1:]
-		e.bytes -= uint64(len(item.msg.Data))
+		// Detach before callbacks to avoid a second delivery during Reset, but keep the buffer charged.
+		e.retryBytes = uint64(len(item.msg.Data))
 		e.mu.Unlock()
 		code := NodeTimeout
 		if send {
@@ -334,30 +374,34 @@ func (e *Endpoint) RetryPendingMessages(now time.Time, maxCount int) int {
 			code = h.Connector.OnSendForwardRequest(h, &item.msg)
 		}
 		if code != OK {
-			e.failed(item.msg, code)
+			e.failed(h, item.msg, code)
 		}
 		count++
 		e.mu.Lock()
+		e.bytes -= e.retryBytes
+		e.retryBytes = 0
 	}
 	e.sending = false
 	e.mu.Unlock()
 	e.reschedule()
 	return count
 }
+
 func (e *Endpoint) CancelPendingMessages() {
 	e.mu.Lock()
 	q := e.queue
-	notify := e.ready() != nil
+	h := e.ready()
 	e.queue = nil
-	e.bytes = 0
+	e.bytes = e.retryBytes
 	e.mu.Unlock()
 	e.reschedule()
-	if notify {
+	if h != nil {
 		for _, p := range q {
-			e.failed(p.msg, Closing)
+			e.failed(h, p.msg, Closing)
 		}
 	}
 }
+
 func (e *Endpoint) Reset() {
 	e.mu.Lock()
 	if e.closed {
@@ -377,9 +421,17 @@ func (e *Endpoint) Reset() {
 		h.Close()
 	}
 }
+
 func (e *Endpoint) GetPendingMessageCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.pendingCount()
+}
+
+func (e *Endpoint) pendingCount() int {
+	if e.retryBytes > 0 {
+		return len(e.queue) + 1
+	}
 	return len(e.queue)
 }
 
@@ -397,62 +449,102 @@ func (e *Endpoint) now() time.Time {
 }
 
 func (e *Endpoint) UpdateDiscovery(n *etcdcli.EtcdDiscoveryNode) {
+	e.StageDiscovery(n)
+	e.FlushDiscovery()
+}
+
+// StageDiscovery updates the node while the caller maintains its endpoint indexes.
+// Call FlushDiscovery after releasing the index lock.
+func (e *Endpoint) StageDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 	var currentInheritedHash uint64
 	if owner, ok := e.GetOwner().(interface{ GetBusInheritedLabelsHash() uint64 }); ok {
 		currentInheritedHash = owner.GetBusInheritedLabelsHash()
 	}
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return
+	}
+	sameNode := e.discovery == n
 	e.discovery = n
 	if n == nil {
 		e.appliedVersion = etcdcli.EtcdDataVersion{}
 		e.appliedInheritedLabelsHash = 0
-		e.mu.Unlock()
+		e.notifyPending = false
 		return
 	}
 	ver := n.GetVersion()
-	if (ver.CreateRevision != 0 || ver.ModifyRevision != 0 || ver.Version != 0) &&
+	if (ver.CreateRevision != 0 || ver.ModifyRevision != 0 || ver.Version != 0 || e.notifying && sameNode) &&
 		e.appliedVersion == ver &&
 		e.appliedInheritedLabelsHash == currentInheritedHash {
-		e.mu.Unlock()
 		return
 	}
 	e.appliedVersion = ver
 	e.appliedInheritedLabelsHash = currentInheritedHash
-	hook := e.onUpdateDiscovery
-	e.mu.Unlock()
-	if hook != nil {
-		hook(n)
+	e.notifyPending = e.onUpdateDiscovery != nil
+}
+
+// FlushDiscovery serializes callbacks and coalesces reentrant updates to the latest node.
+func (e *Endpoint) FlushDiscovery() {
+	e.mu.Lock()
+	if e.notifying || !e.notifyPending || e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.notifying = true
+	defer func() {
+		e.notifying = false
+		e.mu.Unlock()
+	}()
+	for e.notifyPending && !e.closed {
+		e.notifyPending = false
+		hook, n := e.onUpdateDiscovery, e.discovery
+		if hook != nil {
+			e.mu.Unlock()
+			func() {
+				defer e.mu.Lock()
+				hook(n)
+			}()
+		}
 	}
 }
+
 func (e *Endpoint) GetDiscovery() *etcdcli.EtcdDiscoveryNode {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.discovery
 }
+
 func (e *Endpoint) GetID() uint64 {
 	if n := e.GetDiscovery(); n != nil {
 		return n.GetDiscoveryInfo().Id
 	}
 	return 0
 }
+
 func (e *Endpoint) GetName() string {
 	if n := e.GetDiscovery(); n != nil {
 		return n.GetDiscoveryInfo().Name
 	}
 	return ""
 }
+
 func (e *Endpoint) GetPendingMessageSize() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.bytes }
+
 func (e *Endpoint) SetGCTimeout(timeout time.Duration) {
 	e.mu.Lock()
 	e.gcTimeout = timeout
 	e.mu.Unlock()
 }
+
 func (e *Endpoint) SetGCTimepoint(t time.Time) { e.mu.Lock(); e.gc = t; e.mu.Unlock(); e.reschedule() }
+
 func (e *Endpoint) NeedsGC(now time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return len(e.handles) == 0 && !e.gc.IsZero() && !now.Before(e.gc)
 }
+
 func (e *Endpoint) RemoveConnectionHandle(h *ConnectionHandle) {
 	e.mu.Lock()
 	i := slices.Index(e.handles, h)
@@ -476,13 +568,16 @@ func (e *Endpoint) HasConnectionHandle() bool {
 	defer e.mu.Unlock()
 	return len(e.handles) > 0
 }
+
 func (e *Endpoint) GetOwner() types.AppImpl {
 	if e.waker == nil {
 		return nil
 	}
 	return e.waker.owner
 }
+
 func (e *Endpoint) GetGCTimepoint() time.Time { e.mu.Lock(); defer e.mu.Unlock(); return e.gc }
+
 func (e *Endpoint) GetNextPendingMessageTimeout() time.Time {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -491,6 +586,7 @@ func (e *Endpoint) GetNextPendingMessageTimeout() time.Time {
 	}
 	return e.queue[0].expires
 }
+
 func (e *Endpoint) AddWaker(at time.Time) {
 	e.mu.Lock()
 	if e.wake.IsZero() || at.Before(e.wake) {

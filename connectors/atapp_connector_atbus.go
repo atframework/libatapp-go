@@ -12,10 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	utils_log "github.com/atframework/atframe-utils-go/log"
 	"github.com/atframework/libatapp-go/etcdcli"
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
 	app "github.com/atframework/libatapp-go/types"
-	utils_log "github.com/atframework/atframe-utils-go/log"
 	bus "github.com/atframework/libatbus-go"
 	util "github.com/atframework/libatbus-go/channel/utility"
 	ec "github.com/atframework/libatbus-go/error_code"
@@ -24,22 +24,23 @@ import (
 )
 
 type busRoute struct {
-	endpoint  *Endpoint
 	discovery *etcdcli.EtcdDiscoveryNode
 	proxy     uint64
-	lostUntil time.Time
+	handle    *ConnectionHandle
+	queued    bool
 	dial      *busDial
 }
 
 // Retries belong to the physical peer; every logical route through it observes the same deadline.
 type busDial struct {
-	id                                  uint64
-	users                               int
-	next, lostUntil                     time.Time
-	tries                               uint32
+	id                                   uint64
+	users                                int
+	next                                 time.Time
+	tries                                uint32
 	waiting, disconnected, forcedUnready bool
-	activeTarget                        bool
+	activeTarget                         bool
 }
+
 type BusEvent struct {
 	Message       app.Message
 	Result        Code
@@ -48,20 +49,26 @@ type BusEvent struct {
 	PeerID        uint64
 	BusEndpoint   bt.Endpoint
 }
+
 type ConnectorAtbus struct {
 	topologyChanged atomic.Bool
 	discovery       *etcdcli.EtcdDiscoverySet
 	command         func([]string) ([]string, Code)
-	nowFunc         func() time.Time
+	nowFunc         atomic.Pointer[func() time.Time]
 	logger          *utils_log.Logger
 	mu              sync.Mutex
 	node            bus.Node
 	conf            *pb.AtappConfigure
 	routes          map[*ConnectionHandle]*busRoute
+	peers           map[uint64]*busPeer
+	labelPeers      map[uint64]struct{}
+	wakes           busWakeHeap
+	pending         []*ConnectionHandle
 	dials           map[uint64]*busDial
 	policy          bt.TopologyPolicyRule
 	eventMu         sync.Mutex
 	events          []BusEvent
+	registered      []uint64
 }
 
 func stringSet(ss []string) map[string]struct{} {
@@ -71,10 +78,13 @@ func stringSet(ss []string) map[string]struct{} {
 	}
 	return m
 }
+
 func (*ConnectorAtbus) Name() string { return "atapp::connector.atbus" }
+
 func (c *ConnectorAtbus) GetSupportProtocols() []string {
 	return []string{"unix", "pipe", "ipv4", "ipv6", "atcp", "dns"}
 }
+
 func inherited(labels map[string]string, keys []string) map[string]string {
 	out := map[string]string{}
 	for _, k := range keys {
@@ -94,6 +104,7 @@ func busGateways(gateways []*pb.AtappGateway, keys []string) []bt.Gateway {
 	}
 	return out
 }
+
 func nodeConfig(ctx context.Context, conf *pb.AtappConfigure) bt.NodeConfigure {
 	var cfg bt.NodeConfigure
 	bt.SetDefaultNodeConfigure(&cfg)
@@ -139,6 +150,7 @@ func nodeConfig(ctx context.Context, conf *pb.AtappConfigure) bt.NodeConfigure {
 	}
 	return cfg
 }
+
 func (c *ConnectorAtbus) Start(ctx context.Context, id uint64, conf *pb.AtappConfigure) error {
 	return c.StartWithListener(ctx, id, conf, c.OnStartListen)
 }
@@ -150,7 +162,7 @@ func (c *ConnectorAtbus) StartWithListener(ctx context.Context, id uint64, conf 
 	var ret Code
 	for _, addr := range conf.GetBus().GetListen() {
 		code := listen(addr)
-		if code < 0 && (runtime.GOOS != "windows" || code != Code(ec.EN_ATBUS_ERR_SHM_GET_FAILED)) {
+		if code < OK && (runtime.GOOS != "windows" || code != Code(ec.EN_ATBUS_ERR_SHM_GET_FAILED)) {
 			ret = code
 		}
 	}
@@ -173,12 +185,12 @@ func (c *ConnectorAtbus) OnStartListen(addr string) Code {
 	scheme, _, _ := strings.Cut(addr, ":")
 	switch strings.ToLower(scheme) {
 	case "mem", "shm":
-		return Code(ec.EN_ATBUS_ERR_CHANNEL_NOT_SUPPORT)
+		return ChannelNotSupported
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.node == nil {
-		return Code(-1101)
+		return app.EN_ATAPP_ERR_SETUP_ATBUS
 	}
 	return Code(c.node.Listen(addr))
 }
@@ -188,7 +200,7 @@ func (c *ConnectorAtbus) initNode(ctx context.Context, id uint64, conf *pb.Atapp
 	defer c.mu.Unlock()
 	cfg := nodeConfig(ctx, conf)
 	n, code := bus.CreateNode(bt.BusIdType(id), &cfg)
-	if code != 0 {
+	if code != ec.EN_ATBUS_ERR_SUCCESS {
 		return Code(code)
 	}
 	if c.logger != nil {
@@ -200,7 +212,7 @@ func (c *ConnectorAtbus) initNode(ctx context.Context, id uint64, conf *pb.Atapp
 		command := c.command
 		c.mu.Unlock()
 		if command == nil {
-			return bt.ErrorType(-1), nil
+			return ec.EN_ATBUS_ERR_PARAMS, nil
 		}
 		args := make([]string, len(argv))
 		for i, s := range argv {
@@ -217,50 +229,66 @@ func (c *ConnectorAtbus) initNode(ctx context.Context, id uint64, conf *pb.Atapp
 	n.SetEventHandleOnAddEndpoint(func(_ bt.Node, ep bt.Endpoint, status bt.ErrorType) bt.ErrorType {
 		if ep != nil {
 			id := uint64(ep.GetId())
-			if status == 0 {
-				if d := c.dials[id]; d != nil {
-					d.forcedUnready = false
-					d.disconnected = false
-				}
-				if c.discovery != nil {
-					if dn := c.discovery.GetNodeByID(id); dn != nil {
-						c.reloadPeerEndpoint(ep, dn.GetDiscoveryInfo())
-					}
-				}
-			}
 			c.enqueue(BusEvent{EndpointEvent: "app_connected", PeerID: id, BusEndpoint: ep, Result: Code(status)})
 		}
-		return 0
+		return ec.EN_ATBUS_ERR_SUCCESS
 	})
 	n.SetEventHandleOnRemoveEndpoint(func(_ bt.Node, ep bt.Endpoint, status bt.ErrorType) bt.ErrorType {
 		if ep != nil {
 			id := uint64(ep.GetId())
-			if d := c.dials[id]; d != nil {
-				d.disconnected = true
-				for h, r := range c.routes {
-					if r.dial == d {
-						h.SetReady(false)
-					}
-				}
-			}
 			c.enqueue(BusEvent{EndpointEvent: "app_disconnected", PeerID: id, BusEndpoint: ep, Result: Code(status)})
 		}
-		return 0
+		return ec.EN_ATBUS_ERR_SUCCESS
+	})
+	notifyBound := func(ep bt.Endpoint) {
+		if ep != nil {
+			c.eventMu.Lock()
+			c.registered = append(c.registered, uint64(ep.GetId()))
+			c.eventMu.Unlock()
+		}
+	}
+	n.SetEventHandleOnNewConnection(func(_ bt.Node, conn bt.Connection) bt.ErrorType {
+		if conn != nil && conn.IsConnected() {
+			notifyBound(conn.GetBinding())
+		}
+		return ec.EN_ATBUS_ERR_SUCCESS
+	})
+	n.SetEventHandleOnRegister(func(_ bt.Node, ep bt.Endpoint, conn bt.Connection, status bt.ErrorType) bt.ErrorType {
+		if status == ec.EN_ATBUS_ERR_SUCCESS {
+			if ep == nil && conn != nil {
+				ep = conn.GetBinding()
+			}
+			notifyBound(ep)
+		}
+		return ec.EN_ATBUS_ERR_SUCCESS
+	})
+	n.SetEventHandleOnShutdown(func(_ bt.Node, reason bt.ErrorType) bt.ErrorType {
+		c.enqueue(BusEvent{EndpointEvent: "app_shutdown", Result: Code(reason)})
+		return ec.EN_ATBUS_ERR_SUCCESS
 	})
 	n.SetEventHandleOnTopologyUpdateUpstream(func(_ bt.Node, _, _ bt.TopologyPeer, _ *bt.TopologyData) bt.ErrorType {
 		c.topologyChanged.Store(true)
-		return 0
+		return ec.EN_ATBUS_ERR_SUCCESS
 	})
 	n.SetEventHandleOnForwardRequest(func(_ bt.Node, _ bt.Endpoint, _ bt.Connection, m *bt.Message, data []byte) bt.ErrorType {
 		head := m.GetHead()
+		if head.GetSourceBusId() == 0 || m.GetBodyType() != bt.MessageBodyTypeDataTransformReq {
+			return ec.EN_ATBUS_ERR_BAD_DATA
+		}
 		c.enqueue(BusEvent{Message: app.Message{Type: head.GetType(), Sequence: head.GetSequence(), Data: slices.Clone(data), DirectSourceID: head.GetSourceBusId(), SourceId: m.GetBody().GetDataTransformReq().GetFrom()}})
-		return 0
+		return ec.EN_ATBUS_ERR_SUCCESS
 	})
 	n.SetEventHandleOnForwardResponse(func(_ bt.Node, _ bt.Endpoint, _ bt.Connection, m *bt.Message) bt.ErrorType {
+		if m == nil {
+			return bt.ErrorType(app.EN_ATAPP_ERR_SEND_FAILED)
+		}
 		head := m.GetHead()
+		if head.GetSourceBusId() == 0 || m.GetBodyType() != bt.MessageBodyTypeDataTransformRsp {
+			return ec.EN_ATBUS_ERR_BAD_DATA
+		}
 		response := m.GetBody().GetDataTransformRsp()
 		c.OnReceiveForwardResponse(head.GetSourceBusId(), response.GetFrom(), head.GetType(), head.GetSequence(), Code(head.GetResultCode()), response.GetContent(), nil)
-		return 0
+		return ec.EN_ATBUS_ERR_SUCCESS
 	})
 	c.node = n
 	c.conf = conf.Clone()
@@ -269,11 +297,13 @@ func (c *ConnectorAtbus) initNode(ctx context.Context, id uint64, conf *pb.Atapp
 	c.policy = topologyPolicy(conf)
 	return nil
 }
+
 func (c *ConnectorAtbus) enqueue(event BusEvent) {
 	c.eventMu.Lock()
 	c.events = append(c.events, event)
 	c.eventMu.Unlock()
 }
+
 func (c *ConnectorAtbus) Info() (listen []string, upstream uint64, active bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -288,53 +318,110 @@ func (c *ConnectorAtbus) Info() (listen []string, upstream uint64, active bool) 
 	}
 	return listen, upstream, true
 }
+
 func (c *ConnectorAtbus) UpdateTopology(t etcdcli.EtcdWatchEvent, p *pb.AtappTopologyInfo) {
 	if p == nil || p.Id == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.node == nil {
-		return
-	}
-	if t == etcdcli.WatchDelete && p.Id == uint64(c.node.GetId()) {
-		return
-	}
-	r := c.node.GetTopologyRegistry()
 	if t == etcdcli.WatchDelete {
-		r.RemovePeer(bt.BusIdType(p.Id))
-	} else {
-		var data *bt.TopologyData
-		if p.Data != nil {
-			data = &bt.TopologyData{Pid: p.Pid, Hostname: p.Hostname, Labels: maps.Clone(p.Data.Label)}
-		}
-		r.UpdatePeer(bt.BusIdType(p.Id), bt.BusIdType(p.UpstreamId), data)
+		c.RemoveTopologyPeer(p.Id)
+		return
 	}
-	c.updateRouteTopology(p.Id, t == etcdcli.WatchDelete)
-}
-func (c *ConnectorAtbus) RemoveTopologyPeer(id uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.updateRouteTopology(id, true)
+	var data *bt.TopologyData
+	if p.Data != nil {
+		data = &bt.TopologyData{Pid: p.Pid, Hostname: p.Hostname, Labels: p.Data.Label}
+	}
+	c.UpdateTopologyPeer(p.Id, p.UpstreamId, data)
 }
 
-// UpdateTopologyPeer is called after the bus topology registry has applied the peer change.
-func (c *ConnectorAtbus) UpdateTopologyPeer(id, upstream uint64, data *bt.TopologyData) {
+func (c *ConnectorAtbus) RemoveTopologyPeer(id uint64) {
+	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.updateRouteTopology(id, false)
+	if c.node == nil || id == 0 || id == uint64(c.node.GetId()) {
+		return
+	}
+	c.node.GetTopologyRegistry().RemovePeer(bt.BusIdType(id))
+	c.markTopologyLost(id, now)
 }
+
+// UpdateTopologyPeer applies the registry change and updates affected routes under the same lock.
+func (c *ConnectorAtbus) UpdateTopologyPeer(id, upstream uint64, data *bt.TopologyData) {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.node == nil || id == 0 {
+		return
+	}
+	reg := c.node.GetTopologyRegistry()
+	if data != nil {
+		data = &bt.TopologyData{Pid: data.Pid, Hostname: data.Hostname, Labels: maps.Clone(data.Labels)}
+	}
+	if !reg.UpdatePeer(bt.BusIdType(id), bt.BusIdType(upstream), data) {
+		return
+	}
+	p := c.peers[id]
+	if p == nil {
+		return
+	}
+	p.lostUntil = time.Time{}
+	changed := p.topologyUpstreamBusID != upstream
+	p.topologyUpstreamBusID = upstream
+	c.schedule(id)
+	if len(p.targets) == 0 {
+		// A proxy without an application handle is represented by its dependent routes.
+		if changed && !c.endpointAvailable(bt.BusIdType(id)) {
+			c.wakePeer(id)
+		}
+		return
+	}
+	for h, r := range p.targets {
+		if !changed {
+			if h.IsReady() || r.proxy != 0 || (r.dial != nil && r.dial.waiting) || !c.canReconnectDirectly(id) {
+				continue
+			}
+		} else {
+			if r.proxy != 0 {
+				if upstream != 0 && c.onUpstreamPath(id, r.proxy) {
+					continue
+				}
+				c.unbind(r)
+			}
+			if upstream != 0 && c.peers[upstream] != nil && !c.endpointAvailable(bt.BusIdType(id)) {
+				c.via(h, r, bt.BusIdType(upstream), false, now)
+				continue
+			}
+		}
+		if c.connect(h, r, now, changed) == NoConnection {
+			c.wakeRoute(h, r)
+		}
+		c.maybeMarkWaitingDiscoveryLocked(id, r)
+	}
+}
+
+func (c *ConnectorAtbus) onUpstreamPath(id, proxy uint64) bool {
+	for peer := c.node.GetTopologyRegistry().GetPeer(bt.BusIdType(id)); peer != nil; peer = peer.GetUpstream() {
+		if uint64(peer.GetBusId()) == proxy {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *ConnectorAtbus) now() time.Time {
-	if c.nowFunc != nil {
-		return c.nowFunc()
+	if fn := c.nowFunc.Load(); fn != nil {
+		return (*fn)()
 	}
 	return time.Now()
 }
 
+// SetNowFunc installs a clock that may be called concurrently. Nil restores time.Now.
 func (c *ConnectorAtbus) SetNowFunc(fn func() time.Time) {
-	c.mu.Lock()
-	c.nowFunc = fn
-	c.mu.Unlock()
+	if fn == nil {
+		c.nowFunc.Store(nil)
+		return
+	}
+	c.nowFunc.Store(&fn)
 }
 
 func (c *ConnectorAtbus) SetLogger(l *utils_log.Logger) {
@@ -363,18 +450,7 @@ func (c *ConnectorAtbus) endpointAvailable(id bt.BusIdType) bool {
 }
 
 func (c *ConnectorAtbus) maybeMarkWaitingDiscoveryLocked(id uint64, route *busRoute) {
-	if c.node == nil || id == 0 {
-		return
-	}
-	if c.endpointAvailable(bt.BusIdType(id)) {
-		return
-	}
-	relation, _ := c.node.GetTopologyRelation(bt.BusIdType(id))
-	switch relation {
-	case bt.TopologyRelationType_ImmediateUpstream,
-		bt.TopologyRelationType_TransitiveUpstream,
-		bt.TopologyRelationType_ImmediateDownstream,
-		bt.TopologyRelationType_TransitiveDownstream:
+	if c.node == nil || id == 0 || c.endpointAvailable(bt.BusIdType(id)) || !c.canReconnectDirectly(id) {
 		return
 	}
 	// A physical proxy can outlive all direct application routes to its ID.
@@ -383,30 +459,37 @@ func (c *ConnectorAtbus) maybeMarkWaitingDiscoveryLocked(id uint64, route *busRo
 	}
 }
 
-func (c *ConnectorAtbus) updateRouteTopology(id uint64, removed bool) {
-	now := c.now()
-	var grace time.Time
-	if removed {
-		delay := c.conf.GetBus().GetLostTopologyTimeout().AsDuration()
-		if delay <= 0 {
-			delay = 120 * time.Second
-		}
-		grace = now.Add(delay)
+func (c *ConnectorAtbus) canReconnectDirectly(id uint64) bool {
+	relation, _ := c.node.GetTopologyRelation(bt.BusIdType(id))
+	switch relation {
+	case bt.TopologyRelationType_ImmediateUpstream,
+		bt.TopologyRelationType_TransitiveUpstream,
+		bt.TopologyRelationType_ImmediateDownstream,
+		bt.TopologyRelationType_TransitiveDownstream:
+		return false
 	}
-	if d := c.dials[id]; d != nil && (grace.IsZero() || d.lostUntil.IsZero()) {
-		d.lostUntil = grace
+	return true
+}
+
+func (c *ConnectorAtbus) initPeerTopology(id uint64, now time.Time) {
+	if peer := c.node.GetTopologyRegistry().GetPeer(bt.BusIdType(id)); peer == nil {
+		c.markTopologyLost(id, now)
+	} else if up := peer.GetUpstream(); up != nil {
+		c.peers[id].topologyUpstreamBusID = uint64(up.GetBusId())
 	}
-	for h, route := range c.routes {
-		if h.TargetID == id && (grace.IsZero() || route.lostUntil.IsZero()) {
-			route.lostUntil = grace
-			if !removed && c.node != nil {
-				c.connect(h, route, now)
-				if route.lostUntil.IsZero() {
-					c.maybeMarkWaitingDiscoveryLocked(id, route)
-				}
-			}
-		}
+}
+
+func (c *ConnectorAtbus) markTopologyLost(id uint64, now time.Time) {
+	p := c.peers[id]
+	if p == nil || !p.lostUntil.IsZero() {
+		return
 	}
+	delay := c.conf.GetBus().GetLostTopologyTimeout().AsDuration()
+	if delay <= 0 {
+		delay = 120 * time.Second
+	}
+	p.lostUntil = now.Add(delay)
+	c.schedule(id)
 }
 
 func topologyPolicy(conf *pb.AtappConfigure) bt.TopologyPolicyRule {
@@ -424,9 +507,14 @@ func (c *ConnectorAtbus) unbind(r *busRoute) {
 	}
 	d := r.dial
 	r.dial = nil
+	if r.proxy != 0 {
+		c.untrack(r.proxy, r.handle)
+		r.proxy = 0
+	}
 	d.users--
 	if d.users == 0 {
 		delete(c.dials, d.id)
+		c.schedule(d.id)
 		if c.node != nil && !d.activeTarget {
 			up := c.node.GetUpstreamEndpoint()
 			if (up == nil || uint64(up.GetId()) != d.id) && c.node.GetEndpoint(bt.BusIdType(d.id)) != nil {
@@ -446,11 +534,13 @@ func (c *ConnectorAtbus) bind(r *busRoute, h *ConnectionHandle, id uint64) *busD
 		}
 		d.users++
 		r.dial = d
-	}
-	r.proxy = id
-	if h.TargetID == id {
-		r.dial.activeTarget = true
-		r.proxy = 0
+		r.handle = h
+		if h.TargetID == id {
+			d.activeTarget = true
+		} else {
+			r.proxy = id
+			c.track(id, h, r)
+		}
 	}
 	return r.dial
 }
@@ -483,9 +573,7 @@ func (d *busDial) retry(now time.Time, b *pb.AtbusConfigure, connect func()) Cod
 
 func (c *ConnectorAtbus) routeDiscovery(r *busRoute, id uint64) *etcdcli.EtcdDiscoveryNode {
 	if c.discovery != nil {
-		if n := c.discovery.GetNodeByID(id); n != nil {
-			return n
-		}
+		return c.discovery.GetNodeByID(id)
 	}
 	if r != nil && r.discovery != nil && r.discovery.GetDiscoveryInfo().GetId() == id {
 		return r.discovery
@@ -494,35 +582,56 @@ func (c *ConnectorAtbus) routeDiscovery(r *busRoute, id uint64) *etcdcli.EtcdDis
 }
 
 func (c *ConnectorAtbus) via(h *ConnectionHandle, r *busRoute, id bt.BusIdType, active bool, now time.Time) Code {
+	ready := c.endpointAvailable(id)
+	var addr string
+	waiting := false
+	if active && !ready && c.node.GetEndpoint(id) == nil {
+		if info := c.routeDiscovery(r, uint64(id)); info != nil {
+			addr = c.ingressAddress(info)
+			if addr == "" {
+				return NoAvailableAddress
+			}
+		} else {
+			waiting = true
+		}
+	}
+	newProxy := uint64(id) != h.TargetID && c.peers[uint64(id)] == nil
 	d := c.bind(r, h, uint64(id))
-	if c.endpointAvailable(id) {
-		h.SetReady(true)
+	if newProxy {
+		c.initPeerTopology(d.id, now)
+	}
+	defer c.schedule(d.id)
+	if !ready && r.proxy != 0 {
+		for parent, route := range c.peers[r.proxy].targets {
+			if route.proxy != 0 && parent.IsReady() {
+				ready = true
+				break
+			}
+		}
+	}
+	c.setRouteReady(h, ready)
+	if ready {
 		d.tries = 0
 		d.next = time.Time{}
 		d.waiting = false
 		d.disconnected = false
 		return OK
 	}
-	h.SetReady(false)
-	if !active || !d.lostUntil.IsZero() {
-		if d.disconnected {
+	if !active || !c.lostUntil(d.id).IsZero() {
+		if d.disconnected || !d.next.IsZero() {
 			return d.retry(now, c.conf.GetBus(), func() {})
 		}
 		return OK
 	}
 	return d.retry(now, c.conf.GetBus(), func() {
-		info := c.routeDiscovery(r, uint64(id))
-		d.waiting = info == nil
-		if info == nil {
-			return
-		}
-		if addr := c.ingressAddress(info); addr != "" {
+		d.waiting = waiting
+		if addr != "" {
 			c.node.Connect(addr)
 		}
 	})
 }
 
-func (c *ConnectorAtbus) connect(h *ConnectionHandle, r *busRoute, now time.Time) Code {
+func (c *ConnectorAtbus) connect(h *ConnectionHandle, r *busRoute, now time.Time, allowProxy bool) Code {
 	n := c.node
 	id := bt.BusIdType(h.TargetID)
 	if id == 0 {
@@ -530,14 +639,14 @@ func (c *ConnectorAtbus) connect(h *ConnectionHandle, r *busRoute, now time.Time
 	}
 	if id == n.GetId() {
 		c.bind(r, h, uint64(id))
-		h.SetReady(true)
+		c.setRouteReady(h, true)
 		return OK
 	}
-	if c.endpointAvailable(id) {
+	if n.GetEndpoint(id) != nil || c.endpointAvailable(id) {
 		return c.via(h, r, id, false, now)
 	}
 	// Keep a previously selected physical peer while its topology is in the grace period.
-	if r.dial != nil && (!r.lostUntil.IsZero() || !r.dial.lostUntil.IsZero()) {
+	if r.dial != nil && (!c.lostUntil(h.TargetID).IsZero() || !c.lostUntil(r.dial.id).IsZero()) {
 		return c.via(h, r, bt.BusIdType(r.dial.id), false, now)
 	}
 	relation, nextHop := n.GetTopologyRelation(id)
@@ -549,11 +658,8 @@ func (c *ConnectorAtbus) connect(h *ConnectionHandle, r *busRoute, now time.Time
 		}
 	case bt.TopologyRelationType_SameUpstreamPeer, bt.TopologyRelationType_OtherUpstreamPeer, bt.TopologyRelationType_Invalid:
 		// A new intermediate peer does not invalidate a connected ancestor.
-		if r.proxy != 0 && c.endpointAvailable(bt.BusIdType(r.proxy)) {
-			rel, _ := n.GetTopologyRegistry().GetRelation(bt.BusIdType(r.proxy), id)
-			if rel == bt.TopologyRelationType_ImmediateDownstream || rel == bt.TopologyRelationType_TransitiveDownstream {
-				return c.via(h, r, bt.BusIdType(r.proxy), false, now)
-			}
+		if r.proxy != 0 && c.endpointAvailable(bt.BusIdType(r.proxy)) && c.onUpstreamPath(h.TargetID, r.proxy) {
+			return c.via(h, r, bt.BusIdType(r.proxy), false, now)
 		}
 		if rule.GetAllowDirectConnection() && (!rule.GetRequireSameUpstream() || relation == bt.TopologyRelationType_SameUpstreamPeer) {
 			reg := n.GetTopologyRegistry()
@@ -562,40 +668,45 @@ func (c *ConnectorAtbus) connect(h *ConnectionHandle, r *busRoute, now time.Time
 				if relation != bt.TopologyRelationType_Invalid {
 					return TopologyUnknown
 				}
-				if info := c.routeDiscovery(r, h.TargetID); info != nil && c.ingressAddress(info) == "" {
-					break
+				if code := c.via(h, r, id, true, now); code != NoAvailableAddress {
+					return code
 				}
-				return c.via(h, r, id, true, now)
+				break
 			}
 			self := reg.GetPeer(n.GetId())
 			seen := map[bt.BusIdType]bool{}
 			for ; p != nil; p = p.GetUpstream() {
 				pid := p.GetBusId()
-				if seen[pid] || pid == n.GetId() {
+				if (!allowProxy && pid != id) || seen[pid] || pid == n.GetId() {
 					break
 				}
 				seen[pid] = true
 				if self != nil && reg.CheckPolicy(&c.policy, self.GetTopologyData(), p.GetTopologyData()) {
-					// Skip an advertised ancestor with no gateway available to this app.
-					if !c.endpointAvailable(pid) {
-						if info := c.routeDiscovery(r, uint64(pid)); info != nil && c.ingressAddress(info) == "" {
-							continue
-						}
+					if code := c.via(h, r, pid, true, now); code != NoAvailableAddress {
+						return code
 					}
-					return c.via(h, r, pid, true, now)
 				}
 			}
 		}
 	}
-	if up := n.GetUpstreamEndpoint(); up != nil {
+	if up := n.GetUpstreamEndpoint(); allowProxy && up != nil {
 		return c.via(h, r, up.GetId(), false, now)
 	}
 	if r.dial != nil && r.dial.disconnected {
 		return c.via(h, r, bt.BusIdType(r.dial.id), false, now)
 	}
-	h.SetReady(false)
+	c.setRouteReady(h, false)
+	if c.routes[h] == r {
+		// Keep an accepted route reachable by discovery and retry events after losing its proxy.
+		d := c.bind(r, h, h.TargetID)
+		d.waiting = c.routeDiscovery(r, h.TargetID) == nil
+		code := d.retry(now, c.conf.GetBus(), func() {})
+		c.schedule(d.id)
+		return code
+	}
 	return NoAvailableAddress
 }
+
 func (c *ConnectorAtbus) SetDiscoverySet(set *etcdcli.EtcdDiscoverySet) {
 	c.mu.Lock()
 	c.discovery = set
@@ -605,16 +716,17 @@ func (c *ConnectorAtbus) SetDiscoverySet(set *etcdcli.EtcdDiscoverySet) {
 func checkAddressConnectable(addr, hostname string, info *pb.AtappDiscovery) bool {
 	return !util.IsSimplexAddress(addr) && (!util.IsLocalProcessAddress(addr) || info.GetPid() == int32(os.Getpid())) && (!util.IsLocalHostAddress(addr) || info.GetHostname() == hostname)
 }
+
 func CheckAddressConnectable(addr string, n *etcdcli.EtcdDiscoveryNode) bool {
 	return n != nil && checkAddressConnectable(addr, bus.NewNode().GetHostname(), n.GetDiscoveryInfo())
 }
 
 func (c *ConnectorAtbus) ingressAddress(n *etcdcli.EtcdDiscoveryNode) string {
-	info := n.GetDiscoveryInfo()
-	n.ResetIngressIndex()
-	for range n.GetIngressSize() {
-		g := n.NextIngressGateway()
-		if !MatchGateway(g, c.node.GetHostname(), c.conf.GetMetadata()) || !checkAddressConnectable(g.Address, c.node.GetHostname(), info) {
+	var info pb.AtappDiscovery
+	n.CopyKeyTo(&info)
+	hostname := c.node.GetHostname()
+	for g := range n.IngressGateways {
+		if !MatchGateway(g, hostname, c.conf.GetMetadata()) || !checkAddressConnectable(g.Address, hostname, &info) {
 			continue
 		}
 		return g.Address
@@ -623,45 +735,49 @@ func (c *ConnectorAtbus) ingressAddress(n *etcdcli.EtcdDiscoveryNode) string {
 }
 
 func (c *ConnectorAtbus) OnStartConnect(discovery *etcdcli.EtcdDiscoveryNode, ep *Endpoint, _ string, h *ConnectionHandle) (Code, bool) {
+	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.node == nil {
 		return NotInitialized, false
 	}
 	if discovery == nil {
-		return Code(-1), false
+		return InvalidParams, false
 	}
-	r := &busRoute{endpoint: ep, discovery: discovery}
-	now := c.now()
-	code := c.connect(h, r, now)
-	if c.discovery != nil && c.discovery.GetNodeByID(h.TargetID) != nil {
-		r.discovery = nil
+	r := new(busRoute)
+	if c.discovery == nil {
+		r.discovery = discovery
 	}
-	if (code == OK || code == TopologyUnknown) && c.node.GetTopologyRegistry().GetPeer(bt.BusIdType(h.TargetID)) == nil {
-		delay := c.conf.GetBus().GetLostTopologyTimeout().AsDuration()
-		if delay <= 0 {
-			delay = 120 * time.Second
-		}
-		r.lostUntil = now.Add(delay)
-		if r.dial != nil && r.dial.id == h.TargetID && r.dial.lostUntil.IsZero() {
-			r.dial.lostUntil = r.lostUntil
-		}
-	}
+	code := c.connect(h, r, now, true)
 	if code != OK && code != TopologyUnknown {
 		c.unbind(r)
 		return code, false
 	}
 	h.SetPrivateDataU64(h.TargetID)
 	c.routes[h] = r
+	newPeer := c.peers[h.TargetID] == nil
+	c.track(h.TargetID, h, r)
+	if newPeer {
+		c.initPeerTopology(h.TargetID, now)
+	}
+	c.schedule(h.TargetID)
 	return OK, true
 }
+
 func (c *ConnectorAtbus) OnCloseConnection(h *ConnectionHandle) {
 	if h == nil {
 		return
 	}
 	c.mu.Lock()
+	dependents := c.detachRoutes(h, nil)
+	c.mu.Unlock()
+	for _, child := range dependents {
+		child.Close()
+	}
+}
+
+func (c *ConnectorAtbus) detachRoutes(h *ConnectionHandle, dependents []*ConnectionHandle) []*ConnectionHandle {
 	pending := []*ConnectionHandle{h}
-	var dependents []*ConnectionHandle
 	for len(pending) > 0 {
 		current := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
@@ -670,20 +786,19 @@ func (c *ConnectorAtbus) OnCloseConnection(h *ConnectionHandle) {
 			continue
 		}
 		delete(c.routes, current)
+		c.untrack(current.TargetID, current)
 		c.unbind(route)
 		current.SetReady(false)
-		for child, r := range c.routes {
-			if r.proxy == current.TargetID {
+		if p := c.peers[current.TargetID]; p != nil && len(p.targets) == 0 {
+			for child := range p.proxyRoutes {
 				pending = append(pending, child)
 				dependents = append(dependents, child)
 			}
 		}
 	}
-	c.mu.Unlock()
-	for _, child := range dependents {
-		child.Close()
-	}
+	return dependents
 }
+
 func (c *ConnectorAtbus) OnSendForwardRequest(h *ConnectionHandle, msg *app.Message) Code {
 	if h == nil {
 		return NotInitialized
@@ -701,84 +816,108 @@ func (c *ConnectorAtbus) OnSendForwardRequest(h *ConnectionHandle, msg *app.Mess
 	err := c.node.SendDataWithOptions(bt.BusIdType(h.TargetID), msg.Type, msg.Data, &opts)
 	msg.Sequence = opts.GetSequence()
 	if Code(err) == NoConnection || Code(err) == InvalidID {
-		h.SetReady(false)
-		// Routes through this target share the failed physical connection.
-		for dependent, r := range c.routes {
-			if r.proxy == h.TargetID {
-				dependent.SetReady(false)
-			}
-		}
+		c.setRouteReady(h, false)
+		c.wakePeer(h.TargetID)
 	}
 	return Code(err)
 }
+
 func expiredAt(at, now time.Time) bool { return !at.IsZero() && !now.Before(at) }
 
-func (c *ConnectorAtbus) Process(now time.Time) []BusEvent {
-	c.mu.Lock()
-	node := c.node
-	c.mu.Unlock()
-	if node != nil {
-		node.Proc(now)
-	}
-	var expired map[*ConnectionHandle]*Endpoint
-	c.mu.Lock()
-	if c.node != nil {
-		for h, r := range c.routes {
-			if expiredAt(r.lostUntil, now) || r.dial != nil && expiredAt(r.dial.lostUntil, now) || c.connect(h, r, now) == NoConnection {
-				h.SetReady(false)
-				c.unbind(r)
-				delete(c.routes, h)
-				if expired == nil {
-					expired = make(map[*ConnectionHandle]*Endpoint)
-				}
-				expired[h] = r.endpoint
+// Bus callbacks can run both inside Disconnect under mu and during Proc without it.
+// Apply their changes in queue order before evaluating routes.
+func (c *ConnectorAtbus) applyEndpointEventLocked(event *BusEvent) {
+	id := event.PeerID
+	switch event.EndpointEvent {
+	case "app_connected":
+		if event.Result != OK {
+			return
+		}
+		if d := c.dials[id]; d != nil {
+			d.forcedUnready = false
+			d.disconnected = false
+		}
+		if c.discovery != nil {
+			if dn := c.discovery.GetNodeByID(id); dn != nil {
+				c.reloadPeerEndpoint(event.BusEndpoint, dn.GetDiscoveryInfo())
 			}
 		}
+	case "app_disconnected":
+		delete(c.labelPeers, id)
+		if d := c.dials[id]; d != nil {
+			d.disconnected = true
+			for h, r := range c.peers[id].routes {
+				if r.dial == d {
+					c.setRouteReady(h, false)
+				}
+			}
+		}
+	default:
+		return
+	}
+	c.wakePeer(id)
+}
+
+// DrainEvents applies queued bus notifications and due deadlines after the application's node.Proc.
+func (c *ConnectorAtbus) DrainEvents(now time.Time) []BusEvent {
+	var expired []*ConnectionHandle
+	c.mu.Lock()
+	c.eventMu.Lock()
+	events, registered := c.events, c.registered
+	c.events, c.registered = nil, nil
+	c.eventMu.Unlock()
+	if c.node != nil {
+		for i := range events {
+			c.applyEndpointEventLocked(&events[i])
+		}
+		for _, id := range registered {
+			c.wakePeer(id)
+		}
+		c.wakeDue(now)
+		for _, h := range c.pending {
+			r := c.routes[h]
+			if r == nil {
+				continue
+			}
+			r.queued = false
+			if expiredAt(c.lostUntil(h.TargetID), now) || r.proxy != 0 && expiredAt(c.lostUntil(r.proxy), now) ||
+				c.connect(h, r, now, r.proxy != 0) == NoConnection {
+				expired = c.detachRoutes(h, append(expired, h))
+			}
+		}
+		clear(c.pending)
+		c.pending = c.pending[:0]
 	}
 	c.mu.Unlock()
-	for h, ep := range expired {
-		if ep != nil {
-			ep.RemoveConnectionHandle(h)
-		}
+	for _, h := range expired {
+		h.Close()
 	}
-	c.eventMu.Lock()
-	events := c.events
-	c.events = nil
-	c.eventMu.Unlock()
 	return events
 }
+
 func (c *ConnectorAtbus) Close() {
 	c.mu.Lock()
 	node := c.node
 	c.node = nil
-	type boundHandle struct {
-		handle   *ConnectionHandle
-		endpoint *Endpoint
-	}
-	bound := make([]boundHandle, 0, len(c.routes))
-	for h, r := range c.routes {
-		bound = append(bound, boundHandle{h, r.endpoint})
-	}
+	bound := c.routes
 	c.routes = nil
 	c.dials = nil
+	c.peers, c.wakes, c.pending = nil, nil, nil
+	c.labelPeers = nil
 	c.mu.Unlock()
 	if node != nil {
 		node.Reset()
 	}
-	for _, item := range bound {
-		if item.endpoint != nil {
-			item.endpoint.RemoveConnectionHandle(item.handle)
-		} else {
-			item.handle.Close()
-		}
+	for h := range bound {
+		h.Close()
 	}
 	c.eventMu.Lock()
-	c.events = nil
+	c.events, c.registered = nil, nil
 	c.eventMu.Unlock()
 }
 
 func (c *ConnectorAtbus) OnDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *etcdcli.EtcdDiscoveryNode) {
-	if n == nil || n.GetDiscoveryInfo() == nil {
+	if n == nil {
 		return
 	}
 	if event == etcdcli.WatchPut {
@@ -786,10 +925,12 @@ func (c *ConnectorAtbus) OnDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *etcdc
 		return
 	}
 	if event == etcdcli.WatchDelete {
-		id := n.GetDiscoveryInfo().GetId()
+		var key pb.AtappDiscovery
+		n.CopyKeyTo(&key)
+		id := key.Id
 		c.mu.Lock()
-		for _, r := range c.routes {
-			if r.discovery != nil && r.discovery.GetDiscoveryInfo().GetId() == id {
+		if p := c.peers[id]; p != nil {
+			for _, r := range p.targets {
 				r.discovery = nil
 			}
 		}
@@ -799,7 +940,7 @@ func (c *ConnectorAtbus) OnDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *etcdc
 }
 
 func (c *ConnectorAtbus) ReloadEndpointDiscovery(n *etcdcli.EtcdDiscoveryNode) {
-	if n == nil || n.GetDiscoveryInfo() == nil {
+	if n == nil {
 		return
 	}
 	c.mu.Lock()
@@ -820,6 +961,7 @@ func (c *ConnectorAtbus) UpdateDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 	if n == nil {
 		return
 	}
+	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.node == nil {
@@ -832,12 +974,14 @@ func (c *ConnectorAtbus) UpdateDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 	if d := c.dials[info.Id]; d != nil && d.waiting {
 		d.next = time.Time{}
 		d.waiting = false
-		now := c.now()
-		for h, r := range c.routes {
+		for h, r := range c.peers[info.Id].routes {
 			if r.dial == d {
-				c.connect(h, r, now)
+				if c.connect(h, r, now, r.proxy != 0) == NoConnection {
+					c.wakeRoute(h, r)
+				}
 			}
 		}
+		c.schedule(info.Id)
 	}
 	if ep := c.node.GetEndpoint(bt.BusIdType(info.Id)); ep != nil {
 		c.reloadPeerEndpoint(ep, info)
@@ -845,6 +989,10 @@ func (c *ConnectorAtbus) UpdateDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 }
 
 func (c *ConnectorAtbus) reloadPeerEndpoint(ep bt.Endpoint, info *pb.AtappDiscovery) {
+	if c.labelPeers == nil {
+		c.labelPeers = make(map[uint64]struct{})
+	}
+	c.labelPeers[info.Id] = struct{}{}
 	keys := c.conf.GetBus().GetInheritedLabels()
 	gateways := busGateways(info.Gateways, keys)
 	meta := info.Metadata
@@ -862,6 +1010,7 @@ func (c *ConnectorAtbus) reloadPeerEndpoint(ep bt.Endpoint, info *pb.AtappDiscov
 	}
 	ep.Reload(meta.GetScope(), meta.GetNamespaceName(), inherited(meta.GetLabels(), keys), gateways)
 }
+
 func (c *ConnectorAtbus) Reload(conf *pb.AtappConfigure) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -869,10 +1018,10 @@ func (c *ConnectorAtbus) Reload(conf *pb.AtappConfigure) error {
 		return nil
 	}
 	cfg := nodeConfig(c.node.GetConfigure().EventLoopContext, conf)
-	if rc := c.node.ReloadCrypto(cfg.CryptoKeyExchangeType, cfg.CryptoKeyRefreshInterval, cfg.CryptoAllowAlgorithms); rc != 0 {
+	if rc := c.node.ReloadCrypto(cfg.CryptoKeyExchangeType, cfg.CryptoKeyRefreshInterval, cfg.CryptoAllowAlgorithms); rc != ec.EN_ATBUS_ERR_SUCCESS {
 		return Code(rc)
 	}
-	if rc := c.node.ReloadCompression(cfg.CompressionAllowAlgorithms, cfg.CompressionLevel); rc != 0 {
+	if rc := c.node.ReloadCompression(cfg.CompressionAllowAlgorithms, cfg.CompressionLevel); rc != ec.EN_ATBUS_ERR_SUCCESS {
 		return Code(rc)
 	}
 	c.node.ReloadSelfEndpoint(cfg.Scope, cfg.NamespaceName, cfg.NodeLabels, cfg.Gateway)
@@ -894,11 +1043,13 @@ func (c *ConnectorAtbus) Reload(conf *pb.AtappConfigure) error {
 	c.conf = conf.Clone()
 	c.policy = topologyPolicy(conf)
 	if changed && c.discovery != nil {
-		for _, n := range c.discovery.GetSortedNodes(nil) {
-			info := n.GetDiscoveryInfo()
-			if info.Id != uint64(c.node.GetId()) {
-				if ep := c.node.GetEndpoint(bt.BusIdType(info.Id)); ep != nil {
-					c.reloadPeerEndpoint(ep, info)
+		for id := range c.labelPeers {
+			if id == uint64(c.node.GetId()) {
+				continue
+			}
+			if n := c.discovery.GetNodeByID(id); n != nil {
+				if ep := c.node.GetEndpoint(bt.BusIdType(id)); ep != nil {
+					c.reloadPeerEndpoint(ep, n.GetDiscoveryInfo())
 				}
 			}
 		}
@@ -995,33 +1146,28 @@ func (c *ConnectorAtbus) GetConnectionHandleDebugInfo(id uint64) ConnectionHandl
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	info := ConnectionHandleDebugInfo{TimerHandleExpired: true}
+	info.LostTopologyTimeout = c.lostUntil(id)
 	d := c.dials[id]
 	if d != nil {
 		info.Exists = true
-		info.LostTopologyTimeout = d.lostUntil
 		if c.endpointAvailable(bt.BusIdType(id)) && !d.disconnected {
 			info.Flags |= handleReady
 		}
 	}
-	for h, r := range c.routes {
-		if r.proxy == id && id != 0 {
-			info.ProxyForCount++
-		}
-		if h.TargetID != id {
-			continue
-		}
-		info.Exists = true
-		info.Flags |= handleActive
-		info.Flags &^= handleReady
-		if h.IsReady() {
-			info.Flags |= handleReady
-		}
-		info.ProxyBusID = r.proxy
-		if !r.lostUntil.IsZero() {
-			info.LostTopologyTimeout = r.lostUntil
-		}
-		if d == nil {
-			d = r.dial
+	if p := c.peers[id]; p != nil {
+		info.ProxyForCount = len(p.proxyForBusID)
+		for h, r := range p.targets {
+			info.Exists = true
+			info.Flags |= handleActive
+			info.Flags &^= handleReady
+			if h.IsReady() {
+				info.Flags |= handleReady
+			}
+			info.ProxyBusID = r.proxy
+			if d == nil {
+				d = r.dial
+			}
+			break
 		}
 	}
 	if d != nil {
@@ -1041,24 +1187,36 @@ func (c *ConnectorAtbus) GetConnectionHandleDebugInfo(id uint64) ConnectionHandl
 	info.TimerHandleExpired = info.PendingTimerTimeout.IsZero()
 	return info
 }
+
 func (c *ConnectorAtbus) GetConnectionHandleProxyBusID(id uint64) uint64 {
 	return c.GetConnectionHandleDebugInfo(id).ProxyBusID
 }
+
 func (c *ConnectorAtbus) HasConnectionHandle(id uint64) bool {
 	return c.GetConnectionHandleDebugInfo(id).Exists
 }
+
 func (c *ConnectorAtbus) IsConnectionHandleReady(id uint64) bool {
 	return c.GetConnectionHandleDebugInfo(id).Flags&handleReady != 0
 }
+
 func (c *ConnectorAtbus) HasLostTopologyFlag(id uint64) bool {
 	return c.GetConnectionHandleDebugInfo(id).Flags&handleLostTopology != 0
 }
+
 func (c *ConnectorAtbus) GetConnectionHandleReconnectRetryTimes(id uint64) uint32 {
 	return c.GetConnectionHandleDebugInfo(id).ReconnectRetryTimes
 }
-func (c *ConnectorAtbus) SetHandleReadyByBusID(id uint64)   { c.setHandleReadyByBusID(id, true) }
+
+func (c *ConnectorAtbus) SetHandleReadyByBusID(id uint64) { c.setHandleReadyByBusID(id, true) }
+
 func (c *ConnectorAtbus) SetHandleUnreadyByBusID(id uint64) { c.setHandleReadyByBusID(id, false) }
+
 func (c *ConnectorAtbus) setHandleReadyByBusID(id uint64, ready bool) {
+	var now time.Time
+	if !ready {
+		now = c.now()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if d := c.dials[id]; d != nil {
@@ -1069,14 +1227,25 @@ func (c *ConnectorAtbus) setHandleReadyByBusID(id uint64, ready bool) {
 			d.next = time.Time{}
 			d.waiting = false
 		} else {
-			d.retry(c.now(), c.conf.GetBus(), func() {
+			d.retry(now, c.conf.GetBus(), func() {
 				c.maybeMarkWaitingDiscoveryLocked(id, nil)
 			})
 		}
 	}
-	for h, r := range c.routes {
-		if h.TargetID == id || (id != 0 && r.proxy == id) {
-			h.SetReady(ready)
+	c.schedule(id)
+	for h := range c.peers[id].routes {
+		c.setRouteReady(h, ready)
+	}
+}
+
+func (c *ConnectorAtbus) setRouteReady(h *ConnectionHandle, ready bool) {
+	if h.IsReady() == ready || h.IsClosing() {
+		return
+	}
+	h.SetReady(ready)
+	if p := c.peers[h.TargetID]; p != nil {
+		for child := range p.proxyRoutes {
+			c.setRouteReady(child, ready)
 		}
 	}
 }

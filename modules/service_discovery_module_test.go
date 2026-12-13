@@ -149,6 +149,96 @@ func TestSeparatedDiscoveryDeleteRequiresSourceAndPrefersName(t *testing.T) {
 	}
 }
 
+func TestDiscoveryReusesWatchersAndRegistrations(t *testing.T) {
+	cfg := moduleTestEtcdConfig("", true, true)
+	cfg.Hosts = nil
+	m := NewServiceDiscoveryModule(newModuleTestOwner(cfg))
+	defer m.Cleanup()
+	if err := m.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c := m.GetClusterContext()
+	if err := m.InitServiceDiscoveryKeepalivesWatchers(t.Context(), c, false); err != nil {
+		t.Fatal(err)
+	}
+	watchers, actors := c.watchers, c.internalActors()
+	if err := m.InitServiceDiscoveryKeepalivesWatchers(t.Context(), c, false); err != nil {
+		t.Fatal(err)
+	}
+	if c.watchers != watchers || c.internalActors() != actors {
+		t.Fatal("repeated initialization replaced registered watchers or actors")
+	}
+	if _, err := m.InitTopologyKeepalive(c, ""); err != nil || actors[0].GetValue() == "" {
+		t.Fatal("empty value cleared an existing topology registration", err)
+	}
+}
+
+func TestDiscoveryAndTopologyRefreshIndependently(t *testing.T) {
+	cfg := moduleTestEtcdConfig("", true, false)
+	cfg.Hosts = nil
+	owner := newModuleTestOwner(cfg)
+	m := NewServiceDiscoveryModule(owner)
+	defer m.Cleanup()
+	if err := m.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c := m.GetClusterContext()
+	if err := m.InitServiceDiscoveryKeepalivesWatchers(t.Context(), c, false); err != nil {
+		t.Fatal(err)
+	}
+	actors := c.internalActors()
+	topology, discovery := actors[0].GetValue(), actors[1].GetValue()
+	owner.discovery.Pid++
+	owner.topology.UpstreamId++
+	m.SetMaybeUpdateKeepaliveTopologyValue()
+	m.Tick(t.Context())
+	if actors[0].GetValue() == topology || actors[1].GetValue() != discovery || owner.packDiscoveryCalls != 1 {
+		t.Fatal("topology update repacked or changed discovery data")
+	}
+	topology = actors[0].GetValue()
+	owner.topology.UpstreamId++
+	m.nextTick = time.Time{}
+	m.SetMaybeUpdateKeepaliveDiscoveryValue()
+	m.Tick(t.Context())
+	if actors[0].GetValue() != topology || actors[1].GetValue() == discovery || actors[2].GetValue() != actors[1].GetValue() {
+		t.Fatal("discovery update changed topology or missed a discovery index")
+	}
+	discovery = actors[1].GetValue()
+	owner.discovery.Pid++
+	owner.topology.UpstreamId--
+	owner.topology.Pid++
+	m.nextTick = time.Time{}
+	m.SetMaybeUpdateKeepaliveDiscoveryArea()
+	m.SetMaybeUpdateKeepaliveDiscoveryMetadata()
+	m.SetMaybeUpdateKeepaliveTopologyValue()
+	m.Tick(t.Context())
+	if actors[0].GetValue() != topology || actors[1].GetValue() != discovery {
+		t.Fatal("unchanged topology, area and metadata published an unrelated PID change")
+	}
+	owner.discovery.Area = &pb.AtappArea{Region: "cn"}
+	m.nextTick = time.Time{}
+	m.SetMaybeUpdateKeepaliveDiscoveryArea()
+	m.Tick(t.Context())
+	if actors[1].GetValue() == discovery {
+		t.Fatal("changed area did not publish discovery data")
+	}
+}
+
+func TestTopologyEventUsesWatchVersion(t *testing.T) {
+	m := NewServiceDiscoveryModule(nil)
+	defer m.Cleanup()
+	c := m.GetClusterContext()
+	m.applyTopology(c.id, etcdcli.WatchPut, &pb.AtappTopologyInfo{Id: 7}, etcdcli.EtcdDataVersion{CreateRevision: 3, ModifyRevision: 4})
+	var got TopologyEvent
+	m.AddOnTopologyInfoEvent(func(e TopologyEvent) { got = e })
+	next := etcdcli.EtcdDataVersion{ModifyRevision: 5}
+	m.applyTopology(c.id, etcdcli.WatchPut, &pb.AtappTopologyInfo{Id: 7, UpstreamId: 2}, next)
+	stored := m.GetTopologyInfoSet()[7].Version
+	if got.Version != next || stored.CreateRevision != 3 || stored.ModifyRevision != 5 {
+		t.Fatalf("event version %+v, stored version %+v", got.Version, stored)
+	}
+}
+
 func TestTopologySnapshotDeleteKeepsStoredVersion(t *testing.T) {
 	m := NewServiceDiscoveryModule(nil)
 	defer m.Cleanup()

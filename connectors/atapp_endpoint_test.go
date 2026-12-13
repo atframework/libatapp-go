@@ -1,6 +1,7 @@
 package connectors
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -11,11 +12,15 @@ import (
 
 type failingConnector struct {
 	ConnectorLoopback
-	code Code
+	code   Code
+	onSend func()
 }
 
 func (c *failingConnector) OnSendForwardRequest(h *ConnectionHandle, m *app.Message) Code {
-	if c.code != 0 {
+	if c.onSend != nil {
+		c.onSend()
+	}
+	if c.code != OK {
 		return c.code
 	}
 	return c.ConnectorLoopback.OnSendForwardRequest(h, m)
@@ -31,7 +36,7 @@ func TestEndpointRetryOrderAndExpiry(t *testing.T) {
 	b := []byte{1}
 	for _, v := range []byte{1, 2} {
 		b[0] = v
-		if code := e.PushForwardMessage(&app.Message{Data: b}, now); code != 0 {
+		if code := e.PushForwardMessage(&app.Message{Data: b}, now); code != OK {
 			t.Fatal(code)
 		}
 	}
@@ -58,6 +63,102 @@ func TestEndpointRetryOrderAndExpiry(t *testing.T) {
 		t.Fatal(failures)
 	}
 }
+func TestEndpointRetryDuringDirectSend(t *testing.T) {
+	// A concurrent tick can consume the wakeup while a direct send is in flight.
+	var w EndpointWaker
+	e := NewEndpoint(time.Hour, 0, 0, nil, &w)
+	c := new(failingConnector)
+	h := NewConnectionHandle(c, 1)
+	h.SetReady()
+	e.AddConnectionHandle(h)
+	now := time.Now()
+	c.onSend = func() {
+		c.onSend = nil
+		if code := e.PushForwardMessage(&app.Message{Data: []byte{2}}, now); code != OK {
+			t.Fatal(code)
+		}
+		if due := w.PopDue(time.Now()); len(due) != 1 || due[0].RetryPendingMessages(now, 1) != 0 {
+			t.Fatal("direct send was interrupted")
+		}
+	}
+	if code := e.PushForwardMessage(&app.Message{Data: []byte{1}}, now); code != OK {
+		t.Fatal(code)
+	}
+	if due := w.PopDue(time.Now()); len(due) != 1 || due[0].RetryPendingMessages(now, 1) != 1 {
+		t.Fatal("pending message lost its wakeup")
+	}
+}
+
+type responseConnector struct {
+	failingConnector
+	responses []Code
+}
+
+func (c *responseConnector) OnReceiveForwardResponse(h *ConnectionHandle, msg *app.Message, result Code) {
+	c.responses = append(c.responses, result)
+}
+
+func TestEndpointRetryHoldsBufferUntilCallbackReturns(t *testing.T) {
+	now := time.Now()
+	for _, limits := range [][2]uint64{{1, 0}, {0, 1}} {
+		c := new(responseConnector)
+		e := NewEndpoint(time.Second, limits[0], limits[1], func(app.Message, Code) { t.Error("connector response was bypassed") })
+		h := NewConnectionHandle(c, 1)
+		e.AddConnectionHandle(h)
+		msg := &app.Message{Data: []byte{1}}
+		if code := e.PushForwardMessage(msg, now); code != OK {
+			t.Fatal(code)
+		}
+		h.SetReady()
+		c.code = InvalidParams
+		c.onSend = func() {
+			if code := e.PushForwardMessage(msg, now); code != BufferLimit {
+				t.Error("retry released the buffer too early", code)
+			}
+		}
+		e.RetryPendingMessages(now, 1)
+		if !slices.Equal(c.responses, []Code{BufferLimit, InvalidParams}) || e.GetPendingMessageCount() != 0 || e.GetPendingMessageSize() != 0 {
+			t.Error("unexpected failures or retained buffer", c.responses)
+		}
+	}
+}
+
+func TestLoopbackCloseDetachesHandles(t *testing.T) {
+	var c ConnectorLoopback
+	e := NewEndpoint(time.Second, 0, 0, nil)
+	h := NewConnectionHandle(&c, 1)
+	if code, ok := c.OnStartConnect(nil, e, "", h); code != OK || !ok || !h.IsReady() {
+		t.Fatal("failed to connect", code)
+	}
+	e.AddConnectionHandle(h)
+	c.Close()
+	if h.GetPrivateDataU64() == 0 || !h.IsClosing() || e.HasConnectionHandle() {
+		t.Fatal("missing loopback key or retained handle after close")
+	}
+	if code, ok := c.OnStartConnect(nil, e, "", NewConnectionHandle(&c, 1)); code != Closing || ok {
+		t.Fatal("accepted connection after close")
+	}
+}
+
+func TestLoopbackBufferLimitDuringCallback(t *testing.T) {
+	// The current message still occupies its buffer until the callback returns.
+	var c ConnectorLoopback
+	c.SetBufferLimits(1, 1)
+	h := NewConnectionHandle(&c, 1)
+	msg := &app.Message{Data: []byte{1}}
+	if code := c.OnSendForwardRequest(h, msg); code != OK {
+		t.Fatal(code)
+	}
+	c.Process(1, func(app.Message) {
+		if code := c.OnSendForwardRequest(h, msg); code != BufferLimit {
+			t.Fatal("in-flight message did not count towards the limit", code)
+		}
+	})
+	if code := c.OnSendForwardRequest(h, msg); code != OK {
+		t.Fatal("buffer was not released", code)
+	}
+}
+
 func TestLoopbackCallbackReentry(t *testing.T) {
 	var c ConnectorLoopback
 	var values []int32
@@ -69,6 +170,98 @@ func TestLoopbackCallbackReentry(t *testing.T) {
 	c.Process(10, func(m app.Message) { values = append(values, m.Type) })
 	if !slices.Equal(values, []int32{1, 2}) {
 		t.Fatal(values)
+	}
+}
+
+func TestLoopbackBatchProgress(t *testing.T) {
+	for _, limits := range [][2]uint64{{3, 0}, {0, 3}} {
+		var c ConnectorLoopback
+		c.SetBufferLimits(limits[0], limits[1])
+		h := NewConnectionHandle(&c, 1)
+		send := func(id int32) Code {
+			return c.OnSendForwardRequest(h, &app.Message{Type: id, Data: []byte{1}})
+		}
+		if send(1) != OK || send(2) != OK || send(3) != OK {
+			t.Fatal("initial enqueue failed")
+		}
+		if n := c.Process(2, func(m app.Message) {
+			if c.Process(1, nil) != 0 {
+				t.Fatal("nested delivery")
+			}
+			if m.Type == 2 && send(4) != OK {
+				t.Fatal("completed message still counted against limit")
+			}
+			if send(5) != BufferLimit {
+				t.Fatal("in-flight message was released early")
+			}
+		}); n != 2 {
+			t.Fatal(n)
+		}
+		var got []int32
+		c.Process(0, func(m app.Message) { got = append(got, m.Type) })
+		if !slices.Equal(got, []int32{3, 4}) || c.bytes != 0 {
+			t.Fatal(got, c.bytes)
+		}
+	}
+}
+
+func TestLoopbackCloseDuringBatch(t *testing.T) {
+	var c ConnectorLoopback
+	h := NewConnectionHandle(&c, 1)
+	for range 3 {
+		c.OnSendForwardRequest(h, &app.Message{Data: []byte{1}})
+	}
+	if n := c.Process(0, func(app.Message) { c.Close() }); n != 1 || c.Process(0, nil) != 0 {
+		t.Fatal("delivery continued after close", n)
+	}
+}
+
+func TestLoopbackInterruptedBatch(t *testing.T) {
+	var c ConnectorLoopback
+	h := NewConnectionHandle(&c, 1)
+	for id := range int32(3) {
+		c.OnSendForwardRequest(h, &app.Message{Type: id, Data: []byte{1}})
+	}
+	func() {
+		defer func() {
+			if recover() != "interrupted" {
+				t.Fatal("callback panic was not propagated")
+			}
+		}()
+		c.Process(0, func(m app.Message) {
+			if m.Type == 1 {
+				panic("interrupted")
+			}
+		})
+	}()
+	var got []int32
+	c.Process(0, func(m app.Message) { got = append(got, m.Type) })
+	if !slices.Equal(got, []int32{1, 2}) {
+		t.Fatal(got)
+	}
+}
+
+func BenchmarkLoopbackProcess(b *testing.B) {
+	for _, size := range []int{1, 32, 256, 1000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			var c ConnectorLoopback
+			c.SetBufferLimits(1024, 1<<20)
+			queue := make([]app.Message, size)
+			msg := app.Message{Data: []byte{1}}
+			var received int
+			deliver := func(m app.Message) { received += len(m.Data) }
+			b.ReportAllocs()
+			for b.Loop() {
+				for i := range queue {
+					queue[i] = msg
+				}
+				c.queue, c.bytes = queue, uint64(size)
+				c.Process(size, deliver)
+			}
+			if received != b.N*size {
+				b.Fatal(received)
+			}
+		})
 	}
 }
 

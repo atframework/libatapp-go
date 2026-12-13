@@ -27,7 +27,7 @@ func (app *AppInstance) sendSelected(n *EtcdDiscoveryNode, msg *Message, rule *p
 		return connectors.NodeNotFound
 	}
 	if msg == nil {
-		return connectors.Code(-1)
+		return connectors.InvalidParams
 	}
 	copy := *msg
 	copy.ProtocolMetadata = rule

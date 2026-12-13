@@ -9,11 +9,29 @@ import (
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
 )
 
-// Digests from libatapp df6b7f6, over every (ID, hash.first, hash.second) in traversal order.
+// C++ XXH3-128 reference digests over every (ID, high64, low64) in traversal order.
 func TestCppRoutingVectors(t *testing.T) {
 	expected := [2][8]string{
-		{"800b1712c0ca6c18660be756eefafaa4e75f15fd6cf222179febf3477497cdab", "10c5f935e86f11d7c3dccef2a8b675eb729c6a0de8acc74c757b865c981fe5b7", "24fc332fba7e18e6329c673f13fa25bde3d59f234e5d6d95eac7b749700070d3", "24fc332fba7e18e6329c673f13fa25bde3d59f234e5d6d95eac7b749700070d3", "de95d2b667e41ec1724d87386c17197859aa067476fb3a4a0e3dfce18bbf380c", "e367c44d2729bb0ba66849d47e695c81f92474189921a0fb3188800ab6c5f901", "62503d5b26349408ae007a602b6db61304df6adeb0a83deefe20a75ffbedbcde", "62503d5b26349408ae007a602b6db61304df6adeb0a83deefe20a75ffbedbcde"},
-		{"9e0e89f7dd3a01e9fc7a9dd1793c524a2b3e29c8b3cb8e49d72ceaf30315fe2f", "da4b7d3aa457e3b02a6388479dbfb033d632301078e36a4646faa8df4f5985ad", "9901a6cc7d2defbfd071f671bb7d661b5853c024ff3c923b4a57054d3378bc8f", "9901a6cc7d2defbfd071f671bb7d661b5853c024ff3c923b4a57054d3378bc8f", "65235cae7c5d0c478ea8566f50c692e106283b2bb1dbe459115974bc88a48e49", "a5340e19a7a386f172530acbb288daadfeb7f2e261ee0bb11914ebf7bc717020", "aec5e772a2880a9693f0d74038561995b7f82a08caa76d696f4d05bdc66ab3b4", "aec5e772a2880a9693f0d74038561995b7f82a08caa76d696f4d05bdc66ab3b4"},
+		{
+			"a0b59020483ffa8a1c9e91a68fcda398d18b1a2f3462a9df02938d0f8e6331b2",
+			"28f210c438938587e5c35dcf33e54acea82c2ef98cd078019817da780a4608da",
+			"c03004081c6d8692c542aad112b48530fd90d74317afc7a182c9befd145d00fd",
+			"c03004081c6d8692c542aad112b48530fd90d74317afc7a182c9befd145d00fd",
+			"57861da703ff87b075e41083b84809257d5822201e5aa5f71992e51999ffc9ca",
+			"e7812bce0006dde8a820140a3aa774de386ed7e4fc9998357ed7c2605f541d05",
+			"70e232aab0e48d93b7f4629b3e7ee337667407b4f4319aaa50f16da70e0195c4",
+			"70e232aab0e48d93b7f4629b3e7ee337667407b4f4319aaa50f16da70e0195c4",
+		},
+		{
+			"6fda98f07279d4a3b8e4be8dc7b0a4c42d59bf48cc93a8f72ec229f119ea49a9",
+			"d057bbb94aa88c3eeb2cbd31f874d0d5fa1b0c3ff28b5acffd603c50a8d6c03f",
+			"0f8b624ec7f87979578d9eed2837cfde22041406234924a6b40bcb09fc99ce91",
+			"24a9547ab073af72d17d3914242f11cf948e3652cddfe995c6707760c390e01d",
+			"b1090621f8030ef7d22b12fff52c638e744ee6fff20bee4c53297ce146f7dfbe",
+			"b9e1d8d48e123a865ceaf552adad2c7447a5caf5ae174a6589653f66bab63473",
+			"4fce7a1b3692f73364d2f3e53bfaa433754167bfcaf3c6124df284defd96b32d",
+			"0c0dd82248af3601711f5466aba330ec486f9bf744d2feefe1ed1a87c907822c",
+		},
 	}
 	var set EtcdDiscoverySet
 	for id := uint64(1); id <= 32; id++ {
@@ -24,6 +42,9 @@ func TestCppRoutingVectors(t *testing.T) {
 		n := NewEtcdDiscoveryNode()
 		n.CopyFrom(&pb.AtappDiscovery{Id: id, Name: fmt.Sprintf("route-%d", id), Metadata: &pb.AtappMetadata{Group: group}}, EtcdDataVersion{}, 1)
 		set.AddNode(n)
+	}
+	if got := set.GetNodeByID(1).GetNameHash(); got != [2]uint64{0x8519cbadb005495a, 0x4c997df07e3b4244} {
+		t.Errorf("route-1 name hash = %016x", got)
 	}
 	out := make([]NodeHash, 4096)
 	for i, rule := range []*pb.AtappMetadata{nil, {Group: "odd"}} {
@@ -38,6 +59,20 @@ func TestCppRoutingVectors(t *testing.T) {
 				t.Errorf("rule %d mode %d: %d points returned %s, want %s", i, mode, n, got, want)
 			}
 		}
+	}
+}
+
+func TestDiscoveryEmptyMetadataIndex(t *testing.T) {
+	var set EtcdDiscoverySet
+	rule := &pb.AtappMetadata{Group: "blue"}
+	if set.GetNodeByRoundRobin(rule) != nil || set.MetadataIndexSize() != 1 {
+		t.Fatal("missing empty metadata index")
+	}
+	node := NewEtcdDiscoveryNode()
+	node.CopyFrom(&pb.AtappDiscovery{Id: 1, Metadata: rule}, EtcdDataVersion{}, 1)
+	set.AddNode(node)
+	if set.MetadataIndexSize() != 0 || set.GetNodeByConsistentHashString("key", rule) != node {
+		t.Fatal("adding a matching node did not invalidate the empty index")
 	}
 }
 

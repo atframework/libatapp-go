@@ -12,6 +12,7 @@ import (
 type EtcdKeepalive struct {
 	mu                       sync.Mutex
 	owner                    *EtcdCluster
+	index                    int // guarded by owner.mu
 	path                     string
 	value                    string
 	checker                  func(string) bool
@@ -33,13 +34,20 @@ func (a *EtcdKeepalive) GetOwner() *EtcdCluster { return a.owner }
 func (a *EtcdKeepalive) GetValue() string       { a.mu.Lock(); defer a.mu.Unlock(); return a.value }
 func (a *EtcdKeepalive) SetValue(value string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if value != a.value {
-		a.value = value
-		a.generation++
+	if value == a.value {
+		a.mu.Unlock()
+		return
 	}
+	a.value = value
+	a.generation++
+	a.mu.Unlock()
+	a.schedule()
 }
-func (a *EtcdKeepalive) ResetValueChanged() { a.mu.Lock(); a.generation++; a.mu.Unlock() }
+func (a *EtcdKeepalive) bumpGeneration() { a.mu.Lock(); a.generation++; a.mu.Unlock() }
+func (a *EtcdKeepalive) ResetValueChanged() {
+	a.bumpGeneration()
+	a.schedule()
+}
 func (a *EtcdKeepalive) SetChecker(fn func(string) bool) {
 	a.mu.Lock()
 	a.checker = fn
@@ -47,6 +55,7 @@ func (a *EtcdKeepalive) SetChecker(fn func(string) bool) {
 	a.passed = false
 	a.generation++
 	a.mu.Unlock()
+	a.schedule()
 }
 func (a *EtcdKeepalive) SetCheckerValue(value string) {
 	var expected struct{ Identity string }
@@ -74,6 +83,10 @@ func (a *EtcdKeepalive) IsCheckPassed() bool { _, passed, _, _ := a.CheckStatus(
 func (a *EtcdKeepalive) HasData() bool       { _, _, data, _ := a.CheckStatus(); return data }
 func (a *EtcdKeepalive) GetCheckTimes() int  { _, _, _, tries := a.CheckStatus(); return tries }
 func (a *EtcdKeepalive) Close(resetHasData bool) {
+	a.close(resetHasData)
+	a.schedule()
+}
+func (a *EtcdKeepalive) close(resetHasData bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cancel != nil {
@@ -91,8 +104,31 @@ func (a *EtcdKeepalive) Close(resetHasData bool) {
 }
 func (a *EtcdKeepalive) Active() {
 	if a.owner != nil {
+		a.schedule()
 		a.owner.Tick()
 	}
+}
+
+func (c *EtcdCluster) hasActor(a *EtcdKeepalive) bool {
+	return a.owner == c && a.index < len(c.actors) && c.actors[a.index] == a
+}
+
+// Release the actor lock first, since startActor locks the cluster before the actor.
+func (a *EtcdKeepalive) schedule() {
+	if c := a.owner; c != nil {
+		c.mu.Lock()
+		if c.hasActor(a) {
+			c.scheduleActor(a)
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *EtcdCluster) scheduleActor(a *EtcdKeepalive) {
+	if c.pendingActors == nil {
+		c.pendingActors = make(map[*EtcdKeepalive]struct{})
+	}
+	c.pendingActors[a] = struct{}{}
 }
 
 func (a *EtcdKeepalive) refresh(ctx context.Context, c *EtcdCluster, lease int64) error {
@@ -131,7 +167,10 @@ func (a *EtcdKeepalive) refresh(ctx context.Context, c *EtcdCluster, lease int64
 				old = string(r.KVs[0].Value)
 			}
 		}
-		passed := fn == nil || fn(old)
+		passed := fn == nil || func() bool {
+			defer c.enterCallback()()
+			return fn(old)
+		}()
 		a.mu.Lock()
 		if a.generation != gen {
 			a.mu.Unlock()
@@ -157,23 +196,20 @@ func (a *EtcdKeepalive) refresh(ctx context.Context, c *EtcdCluster, lease int64
 		a.hasData = true
 	}
 	a.mu.Unlock()
-	if removed && !slices.Contains(c.actors, a) {
+	if removed && !c.hasActor(a) {
 		c.queueDelete(a.path)
 	}
 	return nil
 }
 func (c *EtcdCluster) queueDelete(path string) {
-	for _, actor := range c.actors {
-		if actor.path == path {
-			return
-		}
+	if c.actorPaths[path] == 0 {
+		c.deletions[path] = 0
 	}
-	c.deletions[path] = 0
 }
 func (c *EtcdCluster) AddKeepalive(a *EtcdKeepalive) bool {
 	c.mu.Lock()
 	c.initLocked()
-	if c.closing || a == nil || a.owner != c || slices.Contains(c.actors, a) {
+	if c.closing || a == nil || a.owner != c || c.hasActor(a) {
 		c.mu.Unlock()
 		return false
 	}
@@ -188,9 +224,17 @@ func (c *EtcdCluster) AddKeepalive(a *EtcdKeepalive) bool {
 		c.enableLease = true
 		c.leaseEpoch++
 	}
+	a.index = len(c.actors)
 	c.actors = append(c.actors, a)
+	if c.actorPaths == nil {
+		c.actorPaths = make(map[string]int)
+	}
+	c.actorPaths[a.path]++
 	c.ready = false
 	active := c.running && c.lease != 0
+	if !active {
+		c.scheduleActor(a)
+	}
 	c.mu.Unlock()
 	if active {
 		c.startActor(a)
@@ -209,12 +253,19 @@ func (c *EtcdCluster) RemoveKeepalive(a *EtcdKeepalive) bool {
 	if retryIndex >= 0 {
 		c.retryActors = slices.Delete(c.retryActors, retryIndex, retryIndex+1)
 	}
-	i := slices.Index(c.actors, a)
-	if i < 0 && retryIndex < 0 {
+	if c.hasActor(a) {
+		last := len(c.actors) - 1
+		c.actors[a.index] = c.actors[last]
+		c.actors[a.index].index = a.index
+		c.actors[last] = nil
+		c.actors = c.actors[:last]
+		delete(c.pendingActors, a)
+		c.actorPaths[a.path]--
+		if c.actorPaths[a.path] == 0 {
+			delete(c.actorPaths, a.path)
+		}
+	} else if retryIndex < 0 {
 		return false
-	}
-	if i >= 0 {
-		c.actors = slices.Delete(c.actors, i, i+1)
 	}
 	_, _, hasData, _ := a.CheckStatus()
 	if hasData {
@@ -223,7 +274,7 @@ func (c *EtcdCluster) RemoveKeepalive(a *EtcdKeepalive) bool {
 	a.mu.Lock()
 	a.removed = true
 	a.mu.Unlock()
-	a.Close(hasData)
+	a.close(hasData)
 	return true
 }
 

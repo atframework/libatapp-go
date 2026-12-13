@@ -301,7 +301,7 @@ func TestLiveEtcdDiscovery(t *testing.T) {
 	if code := a.transport.bus.Disconnect(child.GetId()); code != connectors.OK {
 		t.Fatal(code)
 	}
-	a.transport.bus.Process(time.Now())
+	a.processTransport()
 	for _, id := range []uint64{305, 306} {
 		ep := a.GetEndpointByID(id)
 		if ep == nil || ep.GetReadyConnectionHandle() != nil {

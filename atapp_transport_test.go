@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/atframework/libatapp-go/connectors"
+	ec "github.com/atframework/libatbus-go/error_code"
 )
 
 type testListener struct {
@@ -42,7 +43,7 @@ func TestAppRoutesLoopbackAndStops(t *testing.T) {
 	if err := a.Listen("TEST://second"); err != nil || len(listener.addresses) != 2 || listener.addresses[0] != "test://first" {
 		t.Fatal(listener.addresses, err)
 	}
-	if err := a.Listen("unknown://addr"); err != connectors.Code(-105) {
+	if err := a.Listen("unknown://addr"); err != connectors.Code(ec.EN_ATBUS_ERR_CHANNEL_NOT_SUPPORT) {
 		t.Fatal(err)
 	}
 	if !a.IsInited() {

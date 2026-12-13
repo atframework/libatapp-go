@@ -2,6 +2,7 @@ package connectors
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/atframework/libatapp-go/etcdcli"
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
+	app "github.com/atframework/libatapp-go/types"
 	bus "github.com/atframework/libatbus-go"
 	ec "github.com/atframework/libatbus-go/error_code"
 	bt "github.com/atframework/libatbus-go/types"
@@ -30,7 +32,7 @@ func (n regressionNode) Proc(time.Time) (int32, bt.ErrorType) {
 	if n.proc != nil {
 		n.proc()
 	}
-	return 0, 0
+	return 0, ec.EN_ATBUS_ERR_SUCCESS
 }
 func (n regressionNode) GetTopologyRelation(id bt.BusIdType) (bt.TopologyRelationType, bt.TopologyPeer) {
 	if n.relation != bt.TopologyRelationType_Invalid {
@@ -42,7 +44,7 @@ func (n regressionNode) GetTopologyRelation(id bt.BusIdType) (bt.TopologyRelatio
 func newRegressionNode(t *testing.T, id bt.BusIdType) bus.Node {
 	t.Helper()
 	n, code := bus.CreateNode(id, nil)
-	if code != 0 {
+	if code != ec.EN_ATBUS_ERR_SUCCESS {
 		t.Fatal(code)
 	}
 	return n
@@ -58,6 +60,305 @@ func directConnectRule() *pb.AtappConfigure {
 	return &pb.AtappConfigure{Bus: &pb.AtbusConfigure{Topology: &pb.AtbusTopology{
 		Rule: &pb.AtbusTopologyRule{AllowDirectConnection: true},
 	}}}
+}
+
+type countingBusNode struct {
+	bus.Node
+	checks []bt.BusIdType
+}
+
+func (n *countingBusNode) IsEndpointAvailable(id bt.BusIdType) bool {
+	n.checks = append(n.checks, id)
+	return true
+}
+
+func TestBusDrainOnlyVisitsAffectedRoutes(t *testing.T) {
+	n := &countingBusNode{Node: newRegressionNode(t, 1)}
+	c := ConnectorAtbus{node: n, conf: directConnectRule(), routes: make(map[*ConnectionHandle]*busRoute), dials: make(map[uint64]*busDial)}
+	defer c.Close()
+	now := time.Unix(100, 0)
+	c.SetNowFunc(func() time.Time { return now })
+	for id := uint64(2); id <= 257; id++ {
+		h := NewConnectionHandle(&c, id)
+		if code, ok := c.OnStartConnect(newRegressionDiscovery(id, "remote"), nil, "", h); code != OK || !ok {
+			t.Fatal(id, code)
+		}
+	}
+	n.checks = nil
+	c.DrainEvents(now)
+	if len(n.checks) != 0 {
+		t.Fatal("idle drain probed existing connections", len(n.checks))
+	}
+	c.enqueue(BusEvent{EndpointEvent: "app_connected", PeerID: 42})
+	c.DrainEvents(now)
+	if len(n.checks) == 0 || slices.ContainsFunc(n.checks, func(id bt.BusIdType) bool { return id != 42 }) {
+		t.Fatal("unexpected endpoint checks", n.checks)
+	}
+	c.SetHandleUnreadyByBusID(7)
+	n.checks = nil
+	c.DrainEvents(now.Add(8 * time.Second))
+	if len(n.checks) == 0 || slices.ContainsFunc(n.checks, func(id bt.BusIdType) bool { return id != 7 }) {
+		t.Fatal("retry touched unrelated routes", n.checks)
+	}
+	c.SetHandleReadyByBusID(7)
+	n.checks = nil
+	c.DrainEvents(now.Add(30 * time.Second))
+	if len(n.checks) != 0 {
+		t.Fatal("ready peer retained its retry timer")
+	}
+}
+
+func BenchmarkBusIdleDrain(b *testing.B) {
+	for _, size := range []int{1, 1000, 100000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			c := ConnectorAtbus{node: regressionNode{}, routes: make(map[*ConnectionHandle]*busRoute, size)}
+			now := time.Unix(100, 0)
+			for i := range size {
+				id := uint64(i + 2)
+				h := NewConnectionHandle(&c, id)
+				r := new(busRoute)
+				c.routes[h] = r
+				c.track(id, h, r)
+				c.markTopologyLost(id, now)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				c.DrainEvents(now)
+			}
+		})
+	}
+}
+
+func BenchmarkConnectorNow(b *testing.B) {
+	c := new(ConnectorAtbus)
+	fixed := time.Unix(1, 0)
+	c.SetNowFunc(func() time.Time { return fixed })
+	b.ReportAllocs()
+	for b.Loop() {
+		c.now()
+	}
+}
+
+func TestConnectorClockConcurrentReplacement(t *testing.T) {
+	c := new(ConnectorAtbus)
+	fixed := time.Unix(1, 0)
+	clock := func() time.Time { return fixed }
+	c.SetNowFunc(clock)
+	if c.now() != fixed {
+		t.Fatal("custom clock was not installed")
+	}
+	done := make(chan struct{})
+	go func() {
+		for range 1000 {
+			c.SetNowFunc(nil)
+			c.SetNowFunc(clock)
+		}
+		close(done)
+	}()
+	for range 1000 {
+		if c.now().IsZero() {
+			t.Fatal("unexpected zero time")
+		}
+	}
+	<-done
+	c.SetNowFunc(nil)
+	if c.now() == fixed {
+		t.Fatal("nil clock did not restore time.Now")
+	}
+}
+
+func TestConnectorClockCanReenter(t *testing.T) {
+	c := new(ConnectorAtbus)
+	called := false
+	c.SetNowFunc(func() time.Time {
+		called = true
+		c.GetBusNode()
+		return time.Now()
+	})
+	done := make(chan struct{})
+	go func() {
+		c.RemoveTopologyPeer(2)
+		close(done)
+	}()
+	select {
+	case <-done:
+		if !called {
+			t.Fatal("clock was skipped")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("clock callback deadlocked")
+	}
+}
+
+func TestDrainSerializesBusEndpointCallbacks(t *testing.T) {
+	c := new(ConnectorAtbus)
+	if err := c.initNode(t.Context(), 1, &pb.AtappConfigure{}); err != nil {
+		t.Fatal(err)
+	}
+	n := c.node
+	ep := n.CreateEndpoint(2, n.GetHostname(), n.GetPid())
+	add, remove := n.GetEventHandleOnAddEndpoint(), n.GetEventHandleOnRemoveEndpoint()
+	d := &busDial{id: 2, forcedUnready: true}
+	c.dials[2] = d
+	done := make(chan []BusEvent, 1)
+	go func() {
+		// Disconnect can deliver the callback synchronously under the connector lock.
+		c.mu.Lock()
+		add(n, ep, ec.EN_ATBUS_ERR_SUCCESS)
+		remove(n, ep, ec.EN_ATBUS_ERR_SUCCESS)
+		if !d.forcedUnready || d.disconnected {
+			t.Error("callback modified a dial before draining events")
+		}
+		c.mu.Unlock()
+		done <- c.DrainEvents(time.Now())
+	}()
+	select {
+	case events := <-done:
+		defer c.Close()
+		if len(events) != 2 || events[0].EndpointEvent != "app_connected" || events[1].EndpointEvent != "app_disconnected" ||
+			d.forcedUnready || !d.disconnected {
+			t.Fatal("endpoint events were lost or applied out of order")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("bus callback deadlocked")
+	}
+}
+
+type pendingBusNode struct {
+	regressionNode
+	pending  bt.Endpoint
+	attempts []string
+}
+
+func TestForwardCallbacksRejectIncompleteMessages(t *testing.T) {
+	c := new(ConnectorAtbus)
+	if err := c.initNode(t.Context(), 1, &pb.AtappConfigure{}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	n := c.node
+	request, response := n.GetEventHandleOnForwardRequest(), n.GetEventHandleOnForwardResponse()
+	if code := response(n, nil, nil, nil); code != bt.ErrorType(app.EN_ATAPP_ERR_SEND_FAILED) {
+		t.Error("nil response", code)
+	}
+	wrongBody := bt.NewMessage()
+	wrongBody.MutableHead().SourceBusId = 2
+	for _, msg := range []*bt.Message{new(bt.Message), bt.NewMessage(), wrongBody} {
+		if code := request(n, nil, nil, msg, nil); code != ec.EN_ATBUS_ERR_BAD_DATA {
+			t.Error("invalid request", code)
+		}
+		if code := response(n, nil, nil, msg); code != ec.EN_ATBUS_ERR_BAD_DATA {
+			t.Error("invalid response", code)
+		}
+	}
+	if len(c.DrainEvents(time.Now())) != 0 {
+		t.Fatal("invalid messages were delivered")
+	}
+}
+
+func (n *pendingBusNode) GetEndpoint(id bt.BusIdType) bt.Endpoint {
+	if n.pending != nil && id == n.pending.GetId() {
+		return n.pending
+	}
+	return n.Node.GetEndpoint(id)
+}
+
+func (n *pendingBusNode) Connect(addr string) bt.ErrorType {
+	n.attempts = append(n.attempts, addr)
+	return ec.EN_ATBUS_ERR_SUCCESS
+}
+
+type boundBusConnection struct {
+	bt.Connection
+	ep bt.Endpoint
+}
+
+func (conn boundBusConnection) GetBinding() bt.Endpoint { return conn.ep }
+func (conn boundBusConnection) IsConnected() bool       { return true }
+
+func TestPendingDirectEndpointWakesOnBoundConnection(t *testing.T) {
+	c := new(ConnectorAtbus)
+	if err := c.initNode(t.Context(), 1, &pb.AtappConfigure{}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	n := &pendingBusNode{regressionNode: regressionNode{Node: c.node, available: map[bt.BusIdType]bool{9: true}}}
+	n.pending = n.CreateEndpoint(2, n.GetHostname(), n.GetPid())
+	n.upstream = n.CreateEndpoint(9, n.GetHostname(), n.GetPid())
+	c.node = n
+	h := NewConnectionHandle(c, 2)
+	if code, ok := c.OnStartConnect(newRegressionDiscovery(2, "remote"), nil, "", h); code != OK || !ok || h.IsReady() || c.GetConnectionHandleProxyBusID(2) != 0 {
+		t.Error("pending direct endpoint was bypassed", code, c.GetConnectionHandleDebugInfo(2))
+	}
+	conn := boundBusConnection{ep: n.pending}
+	n.available[2] = true
+	n.GetEventHandleOnRegister()(n, nil, conn, ec.EN_ATBUS_ERR_SUCCESS)
+	c.DrainEvents(time.Now())
+	if !h.IsReady() || c.GetConnectionHandleProxyBusID(2) != 0 {
+		t.Error("registration ignored the connection binding")
+	}
+	h.SetUnready()
+	if onNew := n.GetEventHandleOnNewConnection(); onNew != nil {
+		onNew(n, conn)
+	}
+	if events := c.DrainEvents(time.Now()); len(events) != 0 || !h.IsReady() {
+		t.Fatal("new data connection must wake the route without repeating the add-endpoint event")
+	}
+}
+
+func TestLostTopologyAdvancesRetryDeadline(t *testing.T) {
+	n := &pendingBusNode{regressionNode: regressionNode{Node: newRegressionNode(t, 1)}}
+	conf := directConnectRule()
+	conf.Bus.ReconnectMaxTryTimes = 2
+	c := ConnectorAtbus{node: n, conf: conf, routes: map[*ConnectionHandle]*busRoute{}, dials: map[uint64]*busDial{}}
+	defer c.Close()
+	now := time.Unix(100, 0)
+	c.SetNowFunc(func() time.Time { return now })
+	h := NewConnectionHandle(&c, 2)
+	dn := newRegressionDiscovery(2, n.GetHostname(), "ipv4://127.0.0.1:12345")
+	if code, ok := c.OnStartConnect(dn, nil, "", h); code != OK || !ok || len(n.attempts) != 1 {
+		t.Fatal("initial direct attempt", code, n.attempts)
+	}
+	first := c.GetConnectionHandleDebugInfo(2)
+	c.DrainEvents(first.PendingTimerTimeout)
+	second := c.GetConnectionHandleDebugInfo(2)
+	if !second.PendingTimerTimeout.After(first.PendingTimerTimeout) || second.ReconnectRetryTimes != 2 || len(n.attempts) != 1 {
+		t.Fatal("lost topology rescheduled an expired deadline or redialed", first, second, n.attempts)
+	}
+	c.DrainEvents(second.PendingTimerTimeout)
+	if !h.IsClosing() || len(c.wakes) != 0 {
+		t.Fatal("retry budget did not release the lost peer")
+	}
+}
+
+func TestDirectConnectionWaitsForCurrentDiscovery(t *testing.T) {
+	n := &pendingBusNode{regressionNode: regressionNode{Node: newRegressionNode(t, 1)}}
+	c := ConnectorAtbus{node: n, conf: directConnectRule(), discovery: new(etcdcli.EtcdDiscoverySet), routes: map[*ConnectionHandle]*busRoute{}, dials: map[uint64]*busDial{}}
+	defer c.Close()
+	c.UpdateTopologyPeer(2, 0, nil)
+	h := NewConnectionHandle(&c, 2)
+	stale := newRegressionDiscovery(2, n.GetHostname(), "ipv4://127.0.0.1:12345")
+	if code, ok := c.OnStartConnect(stale, nil, "", h); code != OK || !ok || len(n.attempts) != 0 || c.GetConnectionHandleDebugInfo(2).Flags&HandleFlagWaitingDiscovery == 0 {
+		t.Error("dialed a removed discovery record", code, n.attempts)
+	}
+	current := newRegressionDiscovery(2, n.GetHostname(), "ipv4://127.0.0.1:12346")
+	c.discovery.AddNode(current)
+	c.OnDiscoveryEvent(etcdcli.WatchPut, current)
+	if !slices.Equal(n.attempts, []string{"ipv4://127.0.0.1:12346"}) {
+		t.Fatal("unexpected dial attempts", n.attempts)
+	}
+
+	// A direct retry must not switch to the local upstream when the new address is unusable.
+	n.upstream = n.CreateEndpoint(9, n.GetHostname(), n.GetPid())
+	n.available = map[bt.BusIdType]bool{9: true}
+	c.discovery.RemoveNode(current)
+	c.OnDiscoveryEvent(etcdcli.WatchDelete, current)
+	other := newRegressionDiscovery(2, "another-host", "ipv4://127.0.0.1:12347")
+	c.discovery.AddNode(other)
+	c.OnDiscoveryEvent(etcdcli.WatchPut, other)
+	if info := c.GetConnectionHandleDebugInfo(2); h.IsReady() || info.ProxyBusID != 0 || info.TimerHandleExpired {
+		t.Fatal("direct retry switched to a proxy or lost its deadline", info)
+	}
 }
 
 func TestProcessCustomCommandHandlerCanReenterConnector(t *testing.T) {
@@ -84,7 +385,7 @@ func TestProcessCustomCommandHandlerCanReenterConnector(t *testing.T) {
 	}}
 	done := make(chan struct{})
 	go func() {
-		c.Process(time.Now())
+		c.GetBusNode().Proc(time.Now())
 		close(done)
 	}()
 	select {
@@ -92,7 +393,7 @@ func TestProcessCustomCommandHandlerCanReenterConnector(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("custom command deadlocked while reentering connector APIs")
 	}
-	if commandCode != 0 {
+	if commandCode != ec.EN_ATBUS_ERR_SUCCESS {
 		t.Fatal(commandCode)
 	}
 	c.Close()
@@ -145,7 +446,7 @@ func TestTopologyUnknownHandleExpires(t *testing.T) {
 	if deadline.IsZero() {
 		t.Fatal("unknown topology route has no collection deadline")
 	}
-	c.Process(deadline)
+	c.DrainEvents(deadline)
 	if !h.IsClosing() || ep.HasConnectionHandle() || c.HasConnectionHandle(2) {
 		t.Fatal("unknown topology route survived its deadline")
 	}
@@ -184,7 +485,7 @@ func TestTopologyKeepsProxyInNewUpstreamPath(t *testing.T) {
 		t.Fatal("initial proxy unavailable", code)
 	}
 	c.UpdateTopology(etcdcli.WatchPut, &pb.AtappTopologyInfo{Id: 4, UpstreamId: 3})
-	c.Process(time.Now())
+	c.DrainEvents(time.Now())
 	if !h.IsReady() || c.GetConnectionHandleProxyBusID(4) != 2 {
 		t.Fatal("lost the connected ancestor", c.GetConnectionHandleDebugInfo(4))
 	}

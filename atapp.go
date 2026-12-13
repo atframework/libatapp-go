@@ -29,6 +29,7 @@ import (
 
 	atframe_protocol "github.com/atframework/libatapp-go/protocol/atframe"
 	"github.com/panjf2000/ants/v2"
+	"github.com/zeebo/xxh3"
 
 	libatapp_types "github.com/atframework/libatapp-go/types"
 )
@@ -123,6 +124,7 @@ type AppInstance struct {
 
 	customTimerMu   sync.Mutex
 	customTimers    map[libatapp_types.AppTimerHandle]*appCustomTimer
+	timerQueue      customTimerHeap
 	nextCustomTimer libatapp_types.AppTimerHandle
 	customTimerWake chan struct{}
 
@@ -247,6 +249,11 @@ func (app *AppInstance) runtimeConfig() runtimeConfig {
 	return runtimeConfig{pb: cfg, id: ConvertAppIdByString(id, app.effectiveIDMask()), name: app.config.AppName, hash: app.config.HashCode}
 }
 
+func appNameHash(name string) string {
+	h := xxh3.HashString128Seed(name, etcdcli.HashSeed)
+	return fmt.Sprintf("%016X%016X", h.Hi, h.Lo)
+}
+
 func (app *AppInstance) refreshRuntimeConfigAfterSetup() {
 	state := app.runtimeConfig()
 	cfg := app.config.ConfigPb
@@ -264,8 +271,7 @@ func (app *AppInstance) refreshRuntimeConfigAfterSetup() {
 		state.name = fmt.Sprintf("%s-0x%x", cfg.GetTypeName(), state.id)
 	}
 	cfg.Name = state.name
-	h1, h2 := etcdcli.MurmurHash3X64_128([]byte(state.name), etcdcli.HashSeed)
-	state.hash = fmt.Sprintf("%016X%016X", h1, h2)
+	state.hash = appNameHash(state.name)
 	app.config.AppName = state.name
 	app.config.HashCode = state.hash
 	app.liveConfig.Store(&state)
@@ -921,7 +927,7 @@ func (app *AppInstance) cleanup(initFailedIndex ...int) error {
 func (app *AppInstance) RunCommand(arguments []string) error {
 	// 分发命令处理逻辑
 	if len(arguments) == 0 {
-		return connectors.Code(-1801)
+		return libatapp_types.EN_ATAPP_ERR_COMMAND_IS_NULL
 	}
 	command := arguments[0]
 	args := arguments[1:]
@@ -1287,8 +1293,7 @@ func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string
 	if !explicitArea && previousArea != nil {
 		configPb.Area = previousArea.Clone()
 	}
-	h1, h2 := etcdcli.MurmurHash3X64_128([]byte(name), etcdcli.HashSeed)
-	hash := fmt.Sprintf("%016X%016X", h1, h2)
+	hash := appNameHash(name)
 	// 日志配置单独处理
 	configLog := &atframe_protocol.AtappLog{}
 	var logLoadEnvironemntPrefix string
@@ -1313,8 +1318,8 @@ func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string
 		slices.Sort(labels)
 		var inheritedHash uint64
 		for _, label := range labels {
-			a, b := etcdcli.MurmurHash3X64_128([]byte(label), etcdcli.HashSeed)
-			inheritedHash ^= (a ^ b) + 0x9e3779b97f4a7c15 + (inheritedHash << 6) + (inheritedHash >> 2)
+			labelHash := xxh3.HashStringSeed(label, etcdcli.HashSeed)
+			inheritedHash ^= labelHash + 0x9e3779b97f4a7c15 + (inheritedHash << 6) + (inheritedHash >> 2)
 		}
 		app.liveConfig.Store(&runtimeConfig{pb: configPb, id: id, name: name, hash: hash, host: host, inheritedLabelsHash: inheritedHash})
 	}
@@ -1611,36 +1616,44 @@ func (app *AppInstance) setupTickTimer() error {
 }
 
 func (app *AppInstance) tick() error {
+	_, err := app.tickEvents()
+	return err
+}
+
+func (app *AppInstance) tickEvents() (int, error) {
 	if app.SetFlag(libatapp_types.AppFlagInTick, true) {
-		return nil
+		return 0, nil
 	}
 
 	defer app.SetFlag(libatapp_types.AppFlagInTick, false)
 	atomic.AddUint64(&app.stats.tickCount, 1)
-	now := app.GetSysNow()
-	app.lastTickNano.Store(now.UnixNano())
-
-	roundDeadline := now.Add(app.config.ConfigPb.GetTimer().GetTickRoundTimeout().AsDuration())
+	// Bound work by elapsed time even when SetSysNow freezes the application clock.
+	roundDeadline := time.Now().Add(app.config.ConfigPb.GetTimer().GetTickRoundTimeout().AsDuration())
+	total := 0
 	for {
-		app.processTransport()
-		busy := app.processCustomTimers(app.GetSysNow()) > 0
+		now := app.GetSysNow()
+		app.lastTickNano.Store(now.UnixNano())
 		if app.reloadRequested.Swap(false) {
 			if err := app.Reload(); err != nil {
-				return err
+				return total, err
 			}
 		}
 
+		active := 0
 		tickContext, cancel := context.WithCancel(app.appContext)
 		for _, m := range app.modules {
 			if m.IsEnabled() && m.IsActived() {
 				if m.Tick(tickContext) {
-					busy = true
+					active++
 				}
 			}
 		}
 		cancel()
-		if !busy || !app.GetSysNow().Before(roundDeadline) {
-			return nil
+		active += app.processTransportCount()
+		active += app.processCustomTimers(now)
+		total += active
+		if active == 0 || !time.Now().Before(roundDeadline) {
+			return total, nil
 		}
 	}
 }

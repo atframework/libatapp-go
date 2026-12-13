@@ -51,15 +51,20 @@ type EtcdCluster struct {
 	memberBusy, authBusy, leaseBusy                    bool
 	nextMembers, nextAuth, nextLease                   time.Time
 	actors, retryActors                                []*EtcdKeepalive
+	pendingActors                                      map[*EtcdKeepalive]struct{}
+	actorPaths                                         map[string]int
 	enableLease                                        bool
 	cancelLease                                        context.CancelFunc
 	leaseEpoch                                         uint64
 	watchers                                           []*EtcdWatcher
+	pendingWatchers                                    map[*EtcdWatcher]struct{}
 	deletions                                          map[string]int
 	deleting                                           map[string]bool
 	ctx                                                context.Context
 	cancel                                             context.CancelFunc
 	jobs                                               sync.WaitGroup
+	callbacks                                          atomic.Int32
+	resetDone                                          chan struct{}
 	closed, workersDone                                chan struct{}
 	closeErr                                           error
 	cancelRevoke                                       context.CancelFunc
@@ -359,12 +364,29 @@ func (c *EtcdCluster) changeRunningLocked(running bool) []*clusterListener {
 		return nil
 	}
 	c.running = running
+	list := c.down
 	if running {
-		return slices.Clone(c.up)
+		list = c.up
 	}
-	return slices.Clone(c.down)
+	// Reserve the job before releasing mu so Close cannot miss a pending notification.
+	if len(list) != 0 {
+		c.jobs.Add(1)
+	}
+	return slices.Clone(list)
 }
+
+// A callback running on a cluster job cannot wait for that job to finish.
+func (c *EtcdCluster) enterCallback() func() {
+	c.callbacks.Add(1)
+	return func() { c.callbacks.Add(-1) }
+}
+
 func (c *EtcdCluster) notifyState(list []*clusterListener) {
+	if len(list) == 0 {
+		return
+	}
+	defer c.jobs.Done()
+	defer c.enterCallback()()
 	for _, s := range list {
 		if s.active.Load() {
 			s.fn(c)
@@ -461,6 +483,16 @@ func (c *EtcdCluster) request(ctx context.Context, path string, input any, read 
 
 // ExecuteRequest delivers a prepared request and closes its response body after read returns.
 func (c *EtcdCluster) ExecuteRequest(req *http.Request, read func(*json.Decoder) error) error {
+	if read == nil {
+		return c.executeRequest(req, nil)
+	}
+	return c.executeRequest(req, func(decoder *json.Decoder) error {
+		defer c.enterCallback()()
+		return read(decoder)
+	})
+}
+
+func (c *EtcdCluster) executeRequest(req *http.Request, read func(*json.Decoder) error) error {
 	if req == nil {
 		return errors.New("nil etcd request")
 	}
@@ -574,7 +606,7 @@ func (c *EtcdCluster) CreateRequestKVGet(ctx context.Context, key, end string, l
 func (c *EtcdCluster) Range(ctx context.Context, key, end string, limit, revision int64) (res RangeResponse, err error) {
 	req, err := c.CreateRequestKVGet(ctx, key, end, limit, revision)
 	if err == nil {
-		err = c.ExecuteRequest(req, func(d *json.Decoder) error { return d.Decode(&res) })
+		err = c.executeRequest(req, func(d *json.Decoder) error { return d.Decode(&res) })
 	}
 	return
 }
@@ -898,33 +930,36 @@ func (c *EtcdCluster) activate(leaseChanged bool) {
 		return
 	}
 	listeners := c.changeRunningLocked(true)
-	watchers := slices.Clone(c.watchers)
-	actors := slices.Clone(c.actors)
-	var retry []*EtcdKeepalive
-	if !leaseChanged {
-		retry = slices.Clone(c.retryActors)
-	}
-	c.retryActors = nil
-	c.mu.Unlock()
+	watchers := c.pendingWatchers
+	c.pendingWatchers = nil
+	pending, retry := c.pendingActors, c.retryActors
+	c.pendingActors, c.retryActors = nil, nil
+	var actors []*EtcdKeepalive
 	if leaseChanged {
-		for _, actor := range actors {
-			actor.ResetValueChanged()
-		}
+		// A new lease invalidates every registration, even an unchanged value.
+		actors = slices.Clone(c.actors)
+		pending, retry = nil, nil
+	}
+	c.mu.Unlock()
+	for _, actor := range actors {
+		actor.bumpGeneration()
 	}
 	for _, actor := range retry {
-		actor.ResetValueChanged()
+		actor.bumpGeneration()
+		delete(pending, actor)
 	}
 	c.notifyState(listeners)
-	for _, watcher := range watchers {
+	for watcher := range watchers {
 		watcher.start(c)
 	}
 	for _, actor := range actors {
 		c.startActor(actor)
 	}
 	for _, actor := range retry {
-		if !slices.Contains(actors, actor) {
-			c.startActor(actor)
-		}
+		c.startActor(actor)
+	}
+	for actor := range pending {
+		c.startActor(actor)
 	}
 	c.ResolveReady()
 }
@@ -963,7 +998,7 @@ func (c *EtcdCluster) startActor(actor *EtcdKeepalive) int {
 		actor.queued = false
 		actor.mu.Unlock()
 		c.mu.Lock()
-		if err != nil && slices.Contains(c.actors, actor) {
+		if err != nil && c.hasActor(actor) {
 			c.ready = false
 			if !slices.Contains(c.retryActors, actor) {
 				c.retryActors = append(c.retryActors, actor)
@@ -1051,6 +1086,8 @@ func (c *EtcdCluster) Close(revoke bool) <-chan struct{} {
 	c.actors = nil
 	c.retryActors = nil
 	c.watchers = nil
+	c.pendingActors, c.pendingWatchers = nil, nil
+	c.actorPaths = nil
 	c.up, c.down = nil, nil
 	c.mu.Unlock()
 	for _, actor := range actors {
@@ -1082,15 +1119,38 @@ func (c *EtcdCluster) Close(revoke bool) <-chan struct{} {
 	return closed
 }
 
-// Reset closes the cluster, waits for its old workers, and restores the same
-// defaults as a directly constructed C++ cluster. The cluster can be reused.
+// Reset restores the cluster defaults synchronously unless a cluster callback
+// is active. In that case it requests a reset and returns so the callback can exit.
+// External callers that need a completion barrier should use <-c.RequestReset().
 func (c *EtcdCluster) Reset() {
-	closed := c.Close(false)
-	<-closed
+	done := c.RequestReset()
+	if c.callbacks.Load() == 0 {
+		<-done
+	}
+}
+
+// RequestReset closes the cluster and returns a shared completion signal for
+// overlapping requests. Only wait on it outside callbacks of this cluster.
+func (c *EtcdCluster) RequestReset() <-chan struct{} {
 	c.mu.Lock()
+	c.initLocked()
+	if done := c.resetDone; done != nil {
+		c.mu.Unlock()
+		return done
+	}
+	done := make(chan struct{})
+	c.resetDone = done
 	workersDone := c.workersDone
 	c.mu.Unlock()
-	<-workersDone
+	c.Close(false)
+	go func() {
+		<-workersDone
+		c.finishReset()
+	}()
+	return done
+}
+
+func (c *EtcdCluster) finishReset() {
 	c.mu.Lock()
 	c.config.Store(defaultEtcdConfig())
 	c.hosts = nil
@@ -1116,6 +1176,8 @@ func (c *EtcdCluster) Reset() {
 	if c.ownedClient {
 		c.client, _ = newHTTPClient(defaultEtcdConfig())
 	}
+	close(c.resetDone)
+	c.resetDone = nil
 	c.mu.Unlock()
 }
 

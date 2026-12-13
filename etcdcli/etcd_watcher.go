@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
-	"slices"
 	"sync"
 	"time"
 
@@ -20,6 +19,7 @@ type WatchOptions struct {
 type EtcdWatcher struct {
 	mu        sync.Mutex
 	owner     *EtcdCluster
+	index     int // guarded by owner.mu
 	path, end string
 	options   WatchOptions
 	callback  func(WatchResponse)
@@ -59,18 +59,34 @@ func (w *EtcdWatcher) emit(ctx context.Context, r WatchResponse) {
 	fn := w.callback
 	w.mu.Unlock()
 	if ctx.Err() == nil && fn != nil {
+		defer w.owner.enterCallback()()
 		fn(r)
 	}
 }
+func (c *EtcdCluster) hasWatcher(w *EtcdWatcher) bool {
+	return w.owner == c && w.index < len(c.watchers) && c.watchers[w.index] == w
+}
+
+func (c *EtcdCluster) scheduleWatcher(w *EtcdWatcher) {
+	if c.pendingWatchers == nil {
+		c.pendingWatchers = make(map[*EtcdWatcher]struct{})
+	}
+	c.pendingWatchers[w] = struct{}{}
+}
+
 func (c *EtcdCluster) AddWatcher(w *EtcdWatcher) bool {
 	c.mu.Lock()
 	c.initLocked()
-	if c.closing || w == nil || w.owner != c || slices.Contains(c.watchers, w) {
+	if c.closing || w == nil || w.owner != c || c.hasWatcher(w) {
 		c.mu.Unlock()
 		return false
 	}
+	w.index = len(c.watchers)
 	c.watchers = append(c.watchers, w)
 	active := c.running
+	if !active {
+		c.scheduleWatcher(w)
+	}
 	c.mu.Unlock()
 	if active {
 		w.Active()
@@ -79,12 +95,16 @@ func (c *EtcdCluster) AddWatcher(w *EtcdWatcher) bool {
 }
 func (c *EtcdCluster) RemoveWatcher(w *EtcdWatcher) bool {
 	c.mu.Lock()
-	i := slices.Index(c.watchers, w)
-	if i < 0 {
+	if w == nil || !c.hasWatcher(w) {
 		c.mu.Unlock()
 		return false
 	}
-	c.watchers = slices.Delete(c.watchers, i, i+1)
+	last := len(c.watchers) - 1
+	c.watchers[w.index] = c.watchers[last]
+	c.watchers[w.index].index = w.index
+	c.watchers[last] = nil
+	c.watchers = c.watchers[:last]
+	delete(c.pendingWatchers, w)
 	c.mu.Unlock()
 	// Cancellation follows membership removal and never runs under the cluster
 	// lock, so a watcher callback can remove itself or close the cluster.
@@ -115,7 +135,7 @@ func (w *EtcdWatcher) SetPrevKVEnabled(v bool) { w.mu.Lock(); w.options.PrevKV =
 func (w *EtcdWatcher) start(c *EtcdCluster) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closing || !slices.Contains(c.watchers, w) {
+	if c.closing || !c.hasWatcher(w) {
 		return
 	}
 	w.mu.Lock()
@@ -131,10 +151,15 @@ func (w *EtcdWatcher) start(c *EtcdCluster) {
 		defer c.jobs.Done()
 		defer cancel()
 		w.run(ctx)
+		c.mu.Lock()
 		w.mu.Lock()
 		w.active = false
 		w.cancel = nil
 		w.mu.Unlock()
+		if c.hasWatcher(w) {
+			c.scheduleWatcher(w)
+		}
+		c.mu.Unlock()
 	}()
 }
 func waitFor(ctx context.Context, d time.Duration) bool {
@@ -205,7 +230,7 @@ func (w *EtcdWatcher) run(ctx context.Context) {
 				return
 			}
 			canceled := false
-			err = w.owner.ExecuteRequest(req, func(d *json.Decoder) error {
+			err = w.owner.executeRequest(req, func(d *json.Decoder) error {
 				for watchCtx.Err() == nil {
 					var r WatchResponse
 					if e := d.Decode(&r); e != nil {

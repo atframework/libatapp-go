@@ -7,6 +7,7 @@ import (
 
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
 	bus "github.com/atframework/libatbus-go"
+	ec "github.com/atframework/libatbus-go/error_code"
 	bt "github.com/atframework/libatbus-go/types"
 )
 
@@ -31,7 +32,7 @@ type commandReply struct {
 func newCommandResponseHandler(target bt.BusIdType, opts *bt.NodeSendDataOptions, sent *bool, replies chan<- commandReply) bt.NodeOnCustomCommandResponseFunc {
 	return func(_ bt.Node, _ bt.Endpoint, _ bt.Connection, from bt.BusIdType, data [][]byte, sequence uint64) bt.ErrorType {
 		if !*sent || from != target || sequence != opts.GetSequence() {
-			return 0
+			return ec.EN_ATBUS_ERR_SUCCESS
 		}
 		out := make([][]byte, len(data))
 		for i, part := range data {
@@ -41,7 +42,7 @@ func newCommandResponseHandler(target bt.BusIdType, opts *bt.NodeSendDataOptions
 		case replies <- commandReply{sequence, out}:
 		default:
 		}
-		return 0
+		return ec.EN_ATBUS_ERR_SUCCESS
 	}
 }
 
@@ -49,12 +50,12 @@ func newCommandResponseHandler(target bt.BusIdType, opts *bt.NodeSendDataOptions
 func RunCommand(ctx context.Context, id uint64, conf *pb.AtappConfigure, args []string) ([][]byte, error) {
 	addr := commandAddress(conf.GetBus().GetListen())
 	if addr == "" {
-		return nil, Code(-1802)
+		return nil, NoAvailableAddress
 	}
 	cfg := nodeConfig(ctx, conf)
 	cfg.UpstreamAddress = ""
 	n, rc := bus.CreateNode(0, &cfg)
-	if rc != 0 {
+	if rc != ec.EN_ATBUS_ERR_SUCCESS {
 		return nil, Code(rc)
 	}
 	defer n.Reset()
@@ -63,11 +64,11 @@ func RunCommand(ctx context.Context, id uint64, conf *pb.AtappConfigure, args []
 	var opts bt.NodeSendDataOptions
 	sent := false
 	n.SetEventHandleOnCustomCommandResponse(newCommandResponseHandler(target, &opts, &sent, replies))
-	if rc = n.Start(); rc != 0 {
+	if rc = n.Start(); rc != ec.EN_ATBUS_ERR_SUCCESS {
 		return nil, Code(rc)
 	}
 	rc = n.Connect(addr)
-	if rc != 0 {
+	if rc != ec.EN_ATBUS_ERR_SUCCESS {
 		return nil, Code(rc)
 	}
 	raw := make([][]byte, len(args))
@@ -88,7 +89,7 @@ func RunCommand(ctx context.Context, id uint64, conf *pb.AtappConfigure, args []
 			n.Proc(now)
 			if !sent && n.GetEndpoint(target) != nil {
 				rc = n.SendCustomCommandWithOptions(target, raw, &opts)
-				if rc != 0 {
+				if rc != ec.EN_ATBUS_ERR_SUCCESS {
 					return nil, Code(rc)
 				}
 				sent = true

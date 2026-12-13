@@ -7,6 +7,7 @@ require (
 	github.com/atframework/libatbus-go v1.0.2-0.20261202081758-298cc037cfb9
 	github.com/panjf2000/ants/v2 v2.11.3
 	github.com/stretchr/testify v1.11.1
+	github.com/zeebo/xxh3 v1.2.0
 	google.golang.org/protobuf v1.36.11
 	gopkg.in/yaml.v3 v3.0.1
 )

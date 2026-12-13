@@ -77,6 +77,81 @@ func regressionConfig(host string) *pb.AtappEtcd {
 	}
 }
 
+func BenchmarkIdleClusterActivation(b *testing.B) {
+	for _, count := range []int{1, 100, 1000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			c := &EtcdCluster{running: true, ready: true, lease: 1}
+			for range count {
+				w := NewEtcdWatcher(c, "/peer")
+				w.index = len(c.watchers)
+				w.active = true
+				c.watchers = append(c.watchers, w)
+				a := NewEtcdKeepalive(c, "/peer")
+				a.index = len(c.actors)
+				a.lease, a.applied, a.checked, a.passed = 1, a.generation, true, true
+				c.actors = append(c.actors, a)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				c.activate(false)
+			}
+		})
+	}
+}
+
+func TestClusterActivationTracksPendingWork(t *testing.T) {
+	var puts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v3/kv/put" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		puts.Add(1)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+	c, err := NewEtcdCluster(regressionConfig(server.URL), server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRegressionCluster(t, c)
+	first, second := NewEtcdWatcher(c, "/a"), NewEtcdWatcher(c, "/b")
+	if !c.AddWatcher(first) || !c.AddWatcher(second) || !c.RemoveWatcher(first) || !c.RemoveWatcher(second) || len(c.pendingWatchers) != 0 {
+		t.Fatal("removal retained a pending watcher or lost the moved watcher's index")
+	}
+	c.running, c.lease = true, 1
+	a, b := NewEtcdKeepalive(c, "/shared"), NewEtcdKeepalive(c, "/shared")
+	if !c.AddKeepalive(a) || !c.AddKeepalive(b) {
+		t.Fatal("failed to add keepalives")
+	}
+	c.jobs.Wait()
+	check := func(changed bool, want int32) {
+		t.Helper()
+		c.activate(changed)
+		c.jobs.Wait()
+		if got := puts.Swap(0); got != want {
+			t.Fatalf("got %d registration writes, want %d", got, want)
+		}
+	}
+	check(false, 2)
+	a.SetValue("first")
+	a.SetValue("latest")
+	check(false, 1)
+	a.SetValue("latest")
+	check(false, 0)
+	b.ResetValueChanged()
+	check(false, 1)
+	check(true, 2)
+	a.SetValue("removed")
+	if !c.RemoveKeepalive(a) || len(c.deletions) != 0 {
+		t.Fatal("shared key was deleted too early")
+	}
+	b.SetValue("moved")
+	check(false, 1)
+	if !c.RemoveKeepalive(b) || len(c.deletions) != 1 {
+		t.Fatal("last owner did not queue deletion")
+	}
+}
+
 func TestTickSlowActorsAndMembersDoNotBlockLease(t *testing.T) {
 	// Both actor writes and member discovery remain blocked while two lease
 	// renewals must complete. The two writes also prove per-actor concurrency.
@@ -464,6 +539,80 @@ func TestWatcherRetryRangeUsesOrdinaryHTTPTimeout(t *testing.T) {
 	case <-nextRange:
 	case <-time.After(time.Second):
 		t.Fatal("retry range inherited snapshot timeout or reconnect delay")
+	}
+}
+
+func TestClusterResetFromCallbacks(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v3/lease/grant" {
+			_, _ = io.WriteString(w, `{"ID":"100","TTL":"1"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"header":{"revision":"10"}}`)
+	}))
+	defer server.Close()
+	for _, source := range []string{"watcher", "checker", "decoder", "state"} {
+		t.Run(source, func(t *testing.T) {
+			c, err := NewEtcdCluster(regressionConfig(server.URL), server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			requested := make(chan (<-chan struct{}), 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			reset := func() {
+				c.Reset()
+				requested <- c.RequestReset()
+				<-release
+			}
+			switch source {
+			case "watcher":
+				w := NewEtcdWatcher(c, "/nodes")
+				w.SetEventHandler(func(WatchResponse) { reset() })
+				c.AddWatcher(w)
+				c.Tick()
+			case "checker":
+				a := NewEtcdKeepalive(c, "/node")
+				a.SetChecker(func(string) bool { reset(); return true })
+				c.AddKeepalive(a)
+			case "decoder":
+				req, err := c.CreateRequestKVGet(t.Context(), "k", "", 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				go func() {
+					_ = c.ExecuteRequest(req, func(*json.Decoder) error { reset(); return nil })
+				}()
+			case "state":
+				c.AddOnEventUp(func(*EtcdCluster) { reset() })
+				go c.SetFlag(ClusterRunning, true)
+			}
+			var done <-chan struct{}
+			select {
+			case done = <-requested:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Reset waited for its own callback")
+			}
+			if done != c.RequestReset() {
+				t.Fatal("overlapping resets did not share a completion signal")
+			}
+			select {
+			case <-done:
+				t.Fatal("reset completed before the callback exited")
+			default:
+			}
+			unblock()
+			select {
+			case <-done:
+				if len(c.GetConfHosts()) != 0 || !c.AddWatcher(NewEtcdWatcher(c, "/new")) {
+					t.Fatal("reset did not restore a reusable cluster")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("reset did not finish")
+			}
+			closeRegressionCluster(t, c)
+		})
 	}
 }
 

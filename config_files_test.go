@@ -111,7 +111,7 @@ func TestBusInheritedLabelsHashOnReload(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "labels.yaml")
 	load := func(labels string) uint64 {
 		t.Helper()
-		if err := os.WriteFile(path, []byte("atapp:\n  bus:\n    inherited_labels: ["+labels+"]\n"), 0600); err != nil {
+		if err := os.WriteFile(path, []byte("atapp:\n  name: route-1\n  bus:\n    inherited_labels: ["+labels+"]\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if err := a.LoadConfig(path, "atapp", "", nil); err != nil {
@@ -120,8 +120,20 @@ func TestBusInheritedLabelsHashOnReload(t *testing.T) {
 		return a.GetBusInheritedLabelsHash()
 	}
 	first := load("role, region")
-	if first == 0 || a.GetConfig().ConfigPb.Bus.InheritedLabels[0] != "region" || first != load("region, role") || first == load("region") {
+	// C++ uses XXH3-128 for the published name and combines sorted XXH3-64 label hashes.
+	if got := a.PackDiscovery().GetHashCode(); got != "8519CBADB005495A4C997DF07E3B4244" {
+		t.Errorf("route-1 hash_code = %s", got)
+	}
+	if first != 0x0d78a4e365cee714 {
+		t.Errorf("inherited labels hash = %016x", first)
+	}
+	if a.GetConfig().ConfigPb.Bus.InheritedLabels[0] != "region" || first != load("region, role") || first == load("region") {
 		t.Fatal("inherited label ordering or hash")
+	}
+	a.config.ConfigPb.Name = "route-2"
+	a.refreshRuntimeConfigAfterSetup()
+	if got := a.GetHashCode(); got != "AE704F84D24BC2D930D43B554C206AB3" {
+		t.Errorf("route-2 hash_code after setup = %s", got)
 	}
 }
 

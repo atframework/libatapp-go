@@ -4,9 +4,38 @@ import (
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/atframework/libatapp-go/etcdcli"
 )
+
+func TestNestedTickLeavesBatchToOuterTick(t *testing.T) {
+	m := NewServiceDiscoveryModule(nil)
+	send, release := m.CreateDiscoveryWatcherCallbackListWrapper(nil)
+	defer release()
+	ctx := t.Context()
+	var ids []uint64
+	m.AddOnNodeDiscoveryEvent(func(event NodeEvent) {
+		ids = append(ids, event.Node.GetDiscoveryInfo().GetId())
+		if m.Tick(ctx) {
+			t.Error("nested Tick consumed another frame")
+		}
+	})
+	for _, key := range []string{"/by_id/test-2", "/by_id/test-3"} {
+		send(etcdcli.WatchResponse{Events: []etcdcli.WatchEvent{{KV: etcdcli.EtcdKeyValue{Key: []byte(key)}}}})
+	}
+	done := make(chan bool, 1)
+	go func() { done <- m.Tick(ctx) }()
+	select {
+	case processed := <-done:
+		defer m.Cleanup()
+		if !processed || !slices.Equal(ids, []uint64{2, 3}) || m.Tick(ctx) {
+			t.Fatalf("unexpected batch %v", ids)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("outer Tick blocked on a missing frame")
+	}
+}
 
 func TestWatchCallbacksFollowAppliedEvents(t *testing.T) {
 	m := NewServiceDiscoveryModule(nil)

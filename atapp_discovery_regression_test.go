@@ -7,6 +7,8 @@ import (
 	"github.com/atframework/libatapp-go/connectors"
 	"github.com/atframework/libatapp-go/etcdcli"
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
+	types "github.com/atframework/libatapp-go/types"
+	ec "github.com/atframework/libatbus-go/error_code"
 )
 
 func newDiscoveryRegressionApp(id uint64, name string) *AppInstance {
@@ -21,6 +23,163 @@ func newDiscoveryRegressionNode(id uint64, name string) *etcdcli.EtcdDiscoveryNo
 	n := etcdcli.NewEtcdDiscoveryNode()
 	n.CopyFrom(&pb.AtappDiscovery{Id: id, Name: name}, etcdcli.EtcdDataVersion{}, 1)
 	return n
+}
+
+func TestTopologyWatcherReparentsRoute(t *testing.T) {
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	c := app.GetAtbusConnector()
+	if err := c.Start(t.Context(), 1, &pb.AtappConfigure{}); err != nil {
+		t.Fatal(err)
+	}
+	watch, release := app.discovery.CreateTopologyWatcherCallbackListWrapper(nil)
+	defer release()
+	send := func(key, value string, revision int64) {
+		event := etcdcli.WatchPut
+		if value == "" {
+			event = etcdcli.WatchDelete
+		}
+		watch(etcdcli.WatchResponse{Events: []etcdcli.WatchEvent{{
+			Type: event, KV: etcdcli.EtcdKeyValue{Key: []byte("/topology/" + key), Value: []byte(value), ModRevision: revision},
+		}}})
+		app.discovery.Tick(t.Context())
+	}
+	send("a-2", `{"id":2,"upstream_id":1}`, 1)
+	send("b-3", `{"id":3,"upstream_id":1}`, 2)
+	send("peer-4", `{"id":4,"upstream_id":2}`, 3)
+	h := connectors.NewConnectionHandle(c, 4)
+	if code, ok := c.OnStartConnect(newDiscoveryRegressionNode(4, "peer"), nil, "", h); code != connectors.OK || !ok || c.GetConnectionHandleProxyBusID(4) != 2 {
+		t.Fatal("initial route", code, c.GetConnectionHandleDebugInfo(4))
+	}
+	send("peer-4", `{"id":4,"upstream_id":3}`, 4)
+	if peer := app.GetTopologyPeer(4); peer == nil || peer.GetUpstream() == nil || peer.GetUpstream().GetBusId() != 3 {
+		t.Fatal("registry did not apply the new upstream")
+	}
+	if c.GetConnectionHandleProxyBusID(4) != 3 || c.GetConnectionHandleDebugInfo(2).ProxyForCount != 0 || c.GetConnectionHandleDebugInfo(3).ProxyForCount != 1 {
+		t.Fatal("watcher left stale proxy bindings", c.GetConnectionHandleDebugInfo(4))
+	}
+	send("peer-4", "", 5)
+	if !c.HasLostTopologyFlag(4) {
+		t.Fatal("delete did not start the grace period")
+	}
+	send("peer-4", `{"id":4,"upstream_id":3}`, 6)
+	if c.HasLostTopologyFlag(4) || c.GetConnectionHandleProxyBusID(4) != 3 {
+		t.Fatal("restored topology did not retain the proxy")
+	}
+}
+
+func TestTransportBusShutdown(t *testing.T) {
+	for _, notify := range []bool{false, true} {
+		app := newDiscoveryRegressionApp(1, "local")
+		defer app.closeTransport()
+		c := app.GetAtbusConnector()
+		if err := c.Start(t.Context(), 1, &pb.AtappConfigure{}); err != nil {
+			t.Fatal(err)
+		}
+		node := c.GetBusNode()
+		if !notify {
+			node.SetEventHandleOnShutdown(nil)
+		}
+		node.Shutdown(ec.EN_ATBUS_ERR_SUCCESS)
+		if count := app.processTransportCount(); count != 1 || app.IsClosing() != notify {
+			t.Fatalf("notify=%v, got %d events, closing=%v", notify, count, app.IsClosing())
+		}
+	}
+}
+
+func TestMutableEndpointConnectorSelection(t *testing.T) {
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	self := app.MutableEndpoint(app.selfNode())
+	if h := self.GetReadyConnectionHandle(); h == nil || h.GetPrivateDataU64() == 0 {
+		t.Error("self endpoint bypassed loopback registration")
+	}
+
+	app.AddConnector(&testListener{})
+	remote := etcdcli.NewEtcdDiscoveryNode()
+	atbusAttempts := 0
+	app.GetAtbusConnector().SetNowFunc(func() time.Time {
+		atbusAttempts++
+		// A nested lookup can reset the node's public cursor during connection setup.
+		remote.ResetIngressIndex()
+		return time.Unix(1, 0)
+	})
+	remote.CopyFrom(&pb.AtappDiscovery{
+		Id: 2, Name: "remote", Listen: []string{"ipv4://127.0.0.1:1", "ipv6://[::1]:2", "test://third"},
+	}, etcdcli.EtcdDataVersion{}, 1)
+	ep := app.MutableEndpoint(remote)
+	if atbusAttempts != 1 || ep.GetReadyConnectionHandle() == nil {
+		t.Fatal("expected one atbus route lookup followed by the custom connector", atbusAttempts)
+	}
+}
+
+func TestSendMessageToNodeWhileStopping(t *testing.T) {
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	app.SetFlag(types.AppFlagInitialized, true)
+	app.SetFlag(types.AppFlagStopping, true)
+	if err := app.SendMessageToNode(newDiscoveryRegressionNode(2, "remote"), &Message{}); err != connectors.NodeNotFound {
+		t.Fatal("unexpected endpoint lookup error", err)
+	}
+}
+
+func TestMutableEndpointVersionedLookupAllocations(t *testing.T) {
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	node := etcdcli.NewEtcdDiscoveryNode()
+	node.CopyFrom(&pb.AtappDiscovery{
+		Id: 2, Name: "remote", Metadata: &pb.AtappMetadata{Labels: map[string]string{"role": "test"}},
+	}, etcdcli.EtcdDataVersion{ModifyRevision: 1}, 1)
+	ep := app.MutableEndpoint(node)
+	allocs := testing.AllocsPerRun(100, func() {
+		if app.MutableEndpoint(node) != ep {
+			t.Fatal("cached endpoint changed")
+		}
+	})
+	if allocs != 0 {
+		t.Fatal("unchanged discovery lookup allocated", allocs)
+	}
+}
+
+func TestMutableEndpointReentrantDiscovery(t *testing.T) {
+	app := newDiscoveryRegressionApp(1, "local")
+	first := newDiscoveryRegressionNode(2, "peer")
+	last := newDiscoveryRegressionNode(2, "peer")
+	ep := app.MutableEndpoint(first)
+	var calls int
+	ep.SetOnUpdateDiscovery(func(n *etcdcli.EtcdDiscoveryNode) {
+		calls++
+		if app.GetEndpointByID(2) != ep || app.GetEndpointByName("peer") != ep || ep.GetDiscovery() != n {
+			t.Error("callback observed inconsistent endpoint indexes")
+		}
+		switch calls {
+		case 1:
+			app.MutableEndpoint(first)
+			app.MutableEndpoint(last)
+			if calls != 1 {
+				t.Error("nested update invoked the hook recursively")
+			}
+		case 2:
+			if n != last {
+				t.Error("expected the latest discovery")
+			}
+			app.RemoveEndpoint(ep)
+		}
+	})
+	done := make(chan struct{})
+	go func() {
+		app.MutableEndpoint(first)
+		close(done)
+	}()
+	select {
+	case <-done:
+		defer app.closeTransport()
+		if calls != 2 || app.GetEndpointByID(2) != nil {
+			t.Fatal("discovery update or removal was lost")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("endpoint callback deadlocked")
+	}
 }
 
 func TestDiscoveryPutUsesNameOnlyWithoutID(t *testing.T) {
@@ -48,10 +207,8 @@ func TestDiscoveryDeleteRemovesDistinctIDAndNameEndpoints(t *testing.T) {
 	byID.UpdateDiscovery(changed)
 	byName := connectors.NewEndpoint(time.Second, 0, 0, nil)
 	byName.UpdateDiscovery(newDiscoveryRegressionNode(43, "other"))
-	app.transport.ids[42] = byID
-	app.transport.ids[43] = byName
-	app.transport.names["old"] = byID
-	app.transport.names["shared"] = byName
+	app.transport.indexEndpoint(byID, 42, "old")
+	app.transport.indexEndpoint(byName, 43, "shared")
 
 	// The watcher reports the original key, while the notification prefers the cached name match.
 	app.GetGlobalDiscovery().AddNode(newDiscoveryRegressionNode(42, "old"))

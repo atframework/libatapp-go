@@ -3,6 +3,7 @@ package libatapp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -185,6 +186,31 @@ func TestAppLifecycleInitFailureUsesSpecialRollback(t *testing.T) {
 	require.NotContains(t, events, "cleanup:later")
 }
 
+func TestTickDispatchesModuleMessagesBeforeTimers(t *testing.T) {
+	app := NewAppInstance()
+	m := newLifecycleRegressionModule(app, "probe")
+	require.NoError(t, AtappAddModule(app, m))
+	require.NoError(t, app.Init([]string{"--config", writeLifecycleRegressionConfig(t, ""), "start"}))
+	defer stopLifecycleRegressionApp(t, app)
+	var events []string
+	m.tick = func() bool {
+		if len(events) == 0 {
+			events = append(events, "module")
+			require.NoError(t, app.SendMessageToNode(app.selfNode(), &Message{Data: []byte("tick")}))
+		}
+		return false
+	}
+	app.SetEvtOnForwardRequest(func(_ *AppInstance, _ AppMessageSender, _ Message) int32 {
+		events = append(events, "message")
+		return 0
+	})
+	app.AddCustomTimer(0, func() { events = append(events, "timer") })
+	count, err := app.RunNoblock(1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"module", "message", "timer"}, events)
+	require.GreaterOrEqual(t, count, 2)
+}
+
 func TestAppLifecycleCallbackAndStopOrdering(t *testing.T) {
 	app := NewAppInstance()
 	var events []string
@@ -218,6 +244,49 @@ func TestAppLifecycleCallbackAndStopOrdering(t *testing.T) {
 	require.Equal(t, []string{"payload"}, response)
 	stopLifecycleRegressionApp(t, app)
 	require.Equal(t, []string{"inited", "stop:first", "stop:second", "cleanup:second", "cleanup:first", "cleaned", "unbind:first", "unbind:second", "finally"}, events)
+}
+
+func BenchmarkIdleCustomTimers(b *testing.B) {
+	for _, count := range []int{1, 1000, 10000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			app := NewAppInstance()
+			defer app.stopCustomTimers()
+			now := time.Now()
+			for i := range count {
+				if app.AddCustomTimerAt(now.Add(time.Hour+time.Duration(i)), func() {}) == 0 {
+					b.Fatal("timer registration failed")
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				app.processCustomTimers(now)
+				app.GetNextCustomTimerTickTime()
+			}
+		})
+	}
+}
+
+func TestCustomTimerOrderAndReentry(t *testing.T) {
+	app := NewAppInstance()
+	defer app.stopCustomTimers()
+	now := time.Now().Add(time.Hour)
+	var fired []int
+	later := app.AddCustomTimerAt(now.Add(time.Minute), func() { fired = append(fired, 4) })
+	app.AddCustomTimerAt(now, func() {
+		fired = append(fired, 1)
+		app.RemoveCustomTimer(later)
+		app.AddCustomTimerAt(now, func() { fired = append(fired, 3) })
+	})
+	cancelled := app.AddCustomTimerAt(now.Add(-time.Minute), func() { t.Error("cancelled timer fired") })
+	app.AddCustomTimerAt(now, func() { fired = append(fired, 2) })
+	app.RemoveCustomTimer(cancelled)
+	require.Equal(t, now, app.GetNextCustomTimerTickTime())
+	require.Zero(t, app.processCustomTimers(now.Add(-time.Nanosecond)))
+	require.Equal(t, 2, app.processCustomTimers(now))
+	require.Equal(t, []int{1, 2}, fired)
+	require.Equal(t, 1, app.processCustomTimers(now))
+	require.Equal(t, []int{1, 2, 3}, fired)
+	require.True(t, app.GetNextCustomTimerTickTime().IsZero())
 }
 
 func TestAppLifecycleSuspendStopAndCustomTimers(t *testing.T) {
