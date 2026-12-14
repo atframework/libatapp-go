@@ -62,6 +62,45 @@ func TestCppRoutingVectors(t *testing.T) {
 	}
 }
 
+func TestDiscoverySortedBoundsRespectPodOrder(t *testing.T) {
+	// ID 3 follows ID 5 in both the full and filtered pod order.
+	var set EtcdDiscoverySet
+	rule := &pb.AtappMetadata{Group: "blue"}
+	for pod, id := range []uint64{1, 5, 3} {
+		info := &pb.AtappDiscovery{Id: id, Name: fmt.Sprint(id), Runtime: &pb.AtappDiscoveryRuntime{StatefulPodIndex: int32(pod)}}
+		if pod != 0 {
+			info.Metadata = rule
+		}
+		n := NewEtcdDiscoveryNode()
+		n.CopyFrom(info, EtcdDataVersion{}, 1)
+		set.AddNode(n)
+	}
+	for _, filter := range []*pb.AtappMetadata{nil, rule} {
+		nodes := set.GetSortedNodes(filter)
+		for i, n := range nodes {
+			info := n.GetDiscoveryInfo()
+			for _, name := range []string{"", info.Name} {
+				lo := set.LowerBoundSortedNodes(info.Id, name, filter)
+				hi := set.UpperBoundSortedNodes(info.Id, name, filter)
+				if lo != i || hi != i+1 {
+					t.Errorf("ID %d name %q: got [%d,%d), want [%d,%d)", info.Id, name, lo, hi, i, i+1)
+				}
+			}
+		}
+	}
+	// Missing IDs have no pod index. Use the first qualifying node in traversal order.
+	if set.LowerBoundSortedNodes(4, "", nil) != 1 || set.UpperBoundSortedNodes(6, "", nil) != 3 {
+		t.Error("incorrect insertion position for an unknown ID")
+	}
+	// Name-only records still have a pod key, even with a zero bus ID.
+	n := NewEtcdDiscoveryNode()
+	n.CopyFrom(&pb.AtappDiscovery{Name: "last", Runtime: &pb.AtappDiscoveryRuntime{StatefulPodIndex: 3}}, EtcdDataVersion{}, 1)
+	set.AddNode(n)
+	if set.LowerBoundSortedNodes(0, "last", nil) != 3 || set.UpperBoundSortedNodes(0, "last", nil) != 4 {
+		t.Error("name-only lookup ignored the pod index")
+	}
+}
+
 func TestDiscoveryEmptyMetadataIndex(t *testing.T) {
 	var set EtcdDiscoverySet
 	rule := &pb.AtappMetadata{Group: "blue"}

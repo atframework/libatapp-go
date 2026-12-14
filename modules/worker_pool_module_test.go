@@ -119,6 +119,23 @@ func TestWorkerPoolBasicSpawnAndStopDrain(t *testing.T) {
 	require.Equal(t, types.EN_ATAPP_ERR_WORKER_POOL_CLOSED, m.Spawn(func(WorkerContext) {}))
 }
 
+func TestForeachWorkerQuicklyAllowsReentry(t *testing.T) {
+	// Use real worker slots without background goroutines contending for workerMu.
+	m := NewWorkerPoolModule(newFakeWorkerOwner(nil))
+	m.workers = []*poolWorker{newPoolWorker(m, 1, 10), newPoolWorker(m, 2, 20)}
+	var visited int
+	m.ForeachWorkerQuickly(func(ctx WorkerContext, _ WorkerMeta) bool {
+		// Fail immediately instead of hanging if the callback still holds the lock.
+		require.True(t, m.workerMu.TryLock())
+		m.workerMu.Unlock()
+		require.Equal(t, 2, m.GetCurrentWorkerCount())
+		require.Equal(t, uint64(10), ctx.WorkerUniqueID)
+		visited++
+		return false
+	})
+	require.Equal(t, 1, visited)
+}
+
 func TestWorkerPoolForeachStableAndEventCallbacks(t *testing.T) {
 	owner := newFakeWorkerOwner(&pb.AtappWorkerPool{
 		WorkerNumberMin: 3,

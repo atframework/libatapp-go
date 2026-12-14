@@ -315,8 +315,10 @@ func (s *EtcdDiscoverySet) AddNode(n *EtcdDiscoveryNode) {
 	s.entries[n] = discoveryEntry{n, info, nameHash}
 	s.invalidate(info)
 }
+func (e discoveryEntry) podIndex() int32 { return e.info.Runtime.GetStatefulPodIndex() }
+
 func entryCompare(a, b discoveryEntry) int {
-	if c := cmp.Compare(a.info.Runtime.GetStatefulPodIndex(), b.info.Runtime.GetStatefulPodIndex()); c != 0 {
+	if c := cmp.Compare(a.podIndex(), b.podIndex()); c != 0 {
 		return c
 	}
 	if c := cmp.Compare(a.info.Id, b.info.Id); c != 0 {
@@ -519,7 +521,9 @@ func (n *EtcdDiscoveryNode) CopyKeyTo(out *pb.AtappDiscovery) {
 	out.Hostname = p.GetHostname()
 }
 
-// The returned position indexes GetSortedNodes with the same metadata.
+// LowerBoundSortedNodes returns a position in GetSortedNodes with the same metadata.
+// An empty name matches by ID alone. A registered key supplies the pod index,
+// even if the metadata filter excludes that node.
 func (s *EtcdDiscoverySet) LowerBoundSortedNodes(id uint64, name string, rule *pb.AtappMetadata) int {
 	return s.bound(id, name, rule, false)
 }
@@ -531,13 +535,21 @@ func (s *EtcdDiscoverySet) bound(id uint64, name string, rule *pb.AtappMetadata,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	nodes := s.index(rule).nodes
-	return sort.Search(len(nodes), func(i int) bool {
+	node := s.ids[id]
+	if id == 0 {
+		node = s.names[name]
+	}
+	target, known := s.entries[node]
+	atBound := func(i int) bool {
 		e := nodes[i]
+		if known && e.podIndex() != target.podIndex() {
+			return e.podIndex() > target.podIndex()
+		}
 		if e.info.Id != id {
 			return e.info.Id > id
 		}
 		if name == "" {
-			return true
+			return !upper
 		}
 		c := hashCompare(e.nameHash, h)
 		if c != 0 {
@@ -548,5 +560,16 @@ func (s *EtcdDiscoverySet) bound(id uint64, name string, rule *pb.AtappMetadata,
 			return prefix > name
 		}
 		return prefix >= name
-	})
+	}
+	// Without a pod key, IDs are ordered only within each pod. Return the
+	// first qualifying position in traversal order when several pods exist.
+	if !known && len(nodes) > 1 && nodes[0].podIndex() != nodes[len(nodes)-1].podIndex() {
+		for i := range nodes {
+			if atBound(i) {
+				return i
+			}
+		}
+		return len(nodes)
+	}
+	return sort.Search(len(nodes), atBound)
 }

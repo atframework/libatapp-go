@@ -144,7 +144,7 @@ func TestConnectorClockConcurrentReplacement(t *testing.T) {
 	fixed := time.Unix(1, 0)
 	clock := func() time.Time { return fixed }
 	c.SetNowFunc(clock)
-	if c.now() != fixed {
+	if !c.now().Equal(fixed) {
 		t.Fatal("custom clock was not installed")
 	}
 	done := make(chan struct{})
@@ -162,7 +162,7 @@ func TestConnectorClockConcurrentReplacement(t *testing.T) {
 	}
 	<-done
 	c.SetNowFunc(nil)
-	if c.now() == fixed {
+	if c.now().Equal(fixed) {
 		t.Fatal("nil clock did not restore time.Now")
 	}
 }

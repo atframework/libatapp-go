@@ -123,6 +123,77 @@ func TestSendMessageToNodeWhileStopping(t *testing.T) {
 	}
 }
 
+func TestMutableEndpointRebuildsConnectionOnIDChange(t *testing.T) {
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	app.AddConnector(&testListener{})
+	node := etcdcli.NewEtcdDiscoveryNode()
+	advertise := func(id uint64) *connectors.Endpoint {
+		// A watcher can update the same discovery object in place.
+		node.CopyFrom(&pb.AtappDiscovery{Id: id, Name: "peer", Listen: []string{"test://peer"}}, etcdcli.EtcdDataVersion{}, 1)
+		return app.MutableEndpoint(node)
+	}
+	old := advertise(42)
+	handle := old.GetReadyConnectionHandle()
+	if handle == nil || handle.TargetID != 42 {
+		t.Fatal("missing initial connection")
+	}
+
+	current := advertise(43)
+	if h := current.GetReadyConnectionHandle(); h == nil || h.TargetID != 43 || !handle.IsClosing() {
+		t.Error("connection was not replaced for the new bus ID")
+	}
+	if app.GetEndpointByID(42) != nil || app.GetEndpointByID(43) != current || app.GetEndpointByName("peer") != current {
+		t.Error("stale endpoint index after ID change")
+	}
+	other := newDiscoveryRegressionNode(42, "other")
+	app.handleDiscoveryEvent(etcdcli.WatchPut, other)
+	if app.MutableEndpoint(other) == current || current.GetDiscovery() != node {
+		t.Error("reusing the old ID overwrote the new peer")
+	}
+}
+
+func TestMutableEndpointReleasesPreviousName(t *testing.T) {
+	// Both explicit lookups and watcher updates must retire the old name.
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	ep := app.MutableEndpoint(newDiscoveryRegressionNode(42, "first"))
+	if app.MutableEndpoint(newDiscoveryRegressionNode(42, "second")) != ep || app.GetEndpointByName("first") != nil {
+		t.Error("rename left the previous name registered")
+	}
+	app.handleDiscoveryEvent(etcdcli.WatchPut, newDiscoveryRegressionNode(42, "third"))
+	if app.GetEndpointByName("second") != nil || app.GetEndpointByName("third") != ep {
+		t.Error("PUT left the name index out of sync")
+	}
+}
+
+func TestDiscoveryPutReplacesRegisteredBusID(t *testing.T) {
+	// Name-based sends consult the endpoint cache before the discovery set.
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	app.SetFlag(types.AppFlagInitialized, true)
+	listener := &testListener{}
+	app.AddConnector(listener)
+	old := newDiscoveryRegressionNode(42, "peer")
+	app.GetGlobalDiscovery().AddNode(old)
+	app.MutableEndpoint(old)
+	next := etcdcli.NewEtcdDiscoveryNode()
+	next.CopyFrom(&pb.AtappDiscovery{Id: 43, Name: "peer", Listen: []string{"test://peer"}}, etcdcli.EtcdDataVersion{}, 1)
+	app.GetGlobalDiscovery().AddNode(next)
+	app.handleDiscoveryEvent(etcdcli.WatchPut, next)
+
+	if err := app.SendMessageByName("peer", 1, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	ep := app.GetEndpointByID(43)
+	if ep == nil || ep != app.GetEndpointByName("peer") || app.GetEndpointByID(42) != nil {
+		t.Fatal("send by name used the previous bus ID")
+	}
+	if h := ep.GetReadyConnectionHandle(); h == nil || h.TargetID != 43 || listener.Process(1, nil) != 1 {
+		t.Fatal("send by name did not reach the replacement connection")
+	}
+}
+
 func TestMutableEndpointVersionedLookupAllocations(t *testing.T) {
 	app := newDiscoveryRegressionApp(1, "local")
 	defer app.closeTransport()

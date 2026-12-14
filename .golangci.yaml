@@ -13,7 +13,6 @@ linters:
     depguard:
       rules:
         libatapp-layer-boundary:
-          desc: "libatapp-go may depend on atframe-utils-go and libatbus-go (including detail/) but must not import atsf4g-go"
           files:
             - "$all"
           deny:

@@ -24,7 +24,7 @@ type appTransport struct {
 	waker      *connectors.EndpointWaker
 	ids        map[uint64]*connectors.Endpoint
 	names      map[string]*connectors.Endpoint
-	keys       map[*connectors.Endpoint][]endpointKey
+	keys       map[*connectors.Endpoint]endpointKey
 	bus        connectors.ConnectorAtbus
 	loop       connectors.ConnectorLoopback
 	closed     bool
@@ -94,7 +94,7 @@ func (app *AppInstance) setupTransport() {
 	t.protocols = make(map[string]connectors.Connector)
 	t.ids = make(map[uint64]*connectors.Endpoint)
 	t.names = make(map[string]*connectors.Endpoint)
-	t.keys = make(map[*connectors.Endpoint][]endpointKey)
+	t.keys = make(map[*connectors.Endpoint]endpointKey)
 	app.AddConnector(&t.loop)
 	app.AddConnector(&t.bus)
 	t.bus.SetNowFunc(app.GetSysNow)
@@ -115,15 +115,27 @@ func (app *AppInstance) handleDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *et
 	var info pb.AtappDiscovery
 	n.CopyKeyTo(&info)
 	t := &app.transport
-	t.mu.RLock()
+	t.mu.Lock()
 	registered := slices.Clone(t.registered)
-	ep := t.ids[info.Id]
-	if info.Id == 0 {
-		ep = t.names[info.Name]
+	var ep, stale *connectors.Endpoint
+	if event == etcdcli.WatchPut {
+		if info.Id == 0 {
+			// A name-only notification does not change the connected bus ID.
+			ep = t.names[info.Name]
+			if ep != nil {
+				ep.StageDiscovery(n)
+			}
+		} else if t.ids[info.Id] != nil || (t.names[info.Name] != nil && app.GetDiscoveryNodeByName(info.Name) == n) {
+			// Only an authoritative replacement can evict a peer by name alone.
+			ep, stale = t.stageCachedEndpoint(info.Id, info.Name, n)
+		}
 	}
-	t.mu.RUnlock()
-	if event == etcdcli.WatchPut && ep != nil {
-		ep.UpdateDiscovery(n)
+	t.mu.Unlock()
+	if stale != nil {
+		stale.Reset()
+	}
+	if ep != nil {
+		ep.FlushDiscovery()
 	}
 	for _, c := range registered {
 		if observer, ok := c.(interface {
@@ -170,22 +182,13 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 		t.mu.Unlock()
 		return nil
 	}
-	cached := t.ids[info.Id]
-	var displaced *connectors.Endpoint
-	if named := t.names[info.Name]; named != nil && named != cached {
-		displaced, cached = cached, named
-	}
+	cached, stale := t.stageCachedEndpoint(info.Id, info.Name, n)
 	if cached != nil {
-		if displaced != nil {
-			t.forgetEndpoint(displaced)
-		}
-		t.indexEndpoint(cached, info.Id, info.Name)
-		cached.StageDiscovery(n)
 		t.mu.Unlock()
-		cached.FlushDiscovery()
-		if displaced != nil {
-			displaced.Reset()
+		if stale != nil {
+			stale.Reset()
 		}
+		cached.FlushDiscovery()
 		return cached
 	}
 	cfg := app.runtimeConfig().pb
@@ -204,6 +207,9 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 	e.SetGCTimepoint(app.GetSysNow().Add(gc))
 	t.indexEndpoint(e, info.Id, info.Name)
 	t.mu.Unlock()
+	if stale != nil {
+		stale.Reset()
+	}
 	e.FlushDiscovery()
 	if (info.Id == 0 || info.Id == app.GetId()) && (info.Name == "" || info.Name == app.GetAppName()) {
 		h := connectors.NewConnectionHandle(&t.loop, info.Id)
@@ -443,30 +449,49 @@ func (app *AppInstance) RemoveEndpoint(ep *connectors.Endpoint) {
 	ep.Reset()
 }
 
-// Discovery can change in place, so retain the keys used when publishing the endpoint.
+// Handles are bound to the published bus ID, even if the discovery node changes in place.
+// The caller holds t.mu and must reset the stale endpoint after unlocking.
+func (t *appTransport) stageCachedEndpoint(id uint64, name string, n *etcdcli.EtcdDiscoveryNode) (cached, stale *connectors.Endpoint) {
+	cached = t.ids[id]
+	if named := t.names[name]; named != nil && named != cached {
+		if t.keys[named].id == id {
+			cached = named
+		} else {
+			t.forgetEndpoint(named)
+			stale = named
+		}
+	}
+	if cached != nil {
+		t.indexEndpoint(cached, id, name)
+		cached.StageDiscovery(n)
+	}
+	return cached, stale
+}
+
 func (t *appTransport) indexEndpoint(ep *connectors.Endpoint, id uint64, name string) {
-	var added endpointKey
-	if id != 0 && t.ids[id] != ep {
+	key := endpointKey{id, name}
+	if old, ok := t.keys[ep]; ok {
+		if old == key {
+			return
+		}
+		t.forgetEndpoint(ep)
+	}
+	if id != 0 {
 		t.ids[id] = ep
-		added.id = id
 	}
-	if name != "" && t.names[name] != ep {
+	if name != "" {
 		t.names[name] = ep
-		added.name = name
 	}
-	if added != (endpointKey{}) {
-		t.keys[ep] = append(t.keys[ep], added)
-	}
+	t.keys[ep] = key
 }
 
 func (t *appTransport) forgetEndpoint(ep *connectors.Endpoint) {
-	for _, key := range t.keys[ep] {
-		if t.ids[key.id] == ep {
-			delete(t.ids, key.id)
-		}
-		if t.names[key.name] == ep {
-			delete(t.names, key.name)
-		}
+	key := t.keys[ep]
+	if t.ids[key.id] == ep {
+		delete(t.ids, key.id)
+	}
+	if t.names[key.name] == ep {
+		delete(t.names, key.name)
 	}
 	delete(t.keys, ep)
 }

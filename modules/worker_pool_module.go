@@ -1431,15 +1431,18 @@ func (m *WorkerPoolModule) ForeachWorkerQuickly(fn func(WorkerContext, WorkerMet
 	expect := uint32(m.GetConfigureWorkerExceptCount())
 	minCount := uint32(m.GetConfigureWorkerMinCount())
 
-	var lastWorkerID uint32
-	shouldContinue := true
-
+	// Snapshot IDs before callbacks can reenter the pool or trigger rescaling.
 	m.workerMu.Lock()
+	contexts := make([]WorkerContext, 0, len(m.workers))
 	for _, w := range m.workers {
-		if w == nil || w.isExiting() {
-			continue
+		if w != nil && !w.isExiting() {
+			contexts = append(contexts, w.getContext())
 		}
-		ctx := w.getContext()
+	}
+	m.workerMu.Unlock()
+
+	var lastWorkerID uint32
+	for _, ctx := range contexts {
 		var meta WorkerMeta
 		switch {
 		case ctx.WorkerID <= minCount:
@@ -1451,13 +1454,11 @@ func (m *WorkerPoolModule) ForeachWorkerQuickly(fn func(WorkerContext, WorkerMet
 		}
 		lastWorkerID = ctx.WorkerID
 		if !fn(ctx, meta) {
-			shouldContinue = false
-			break
+			return
 		}
 	}
-	m.workerMu.Unlock()
 
-	if !shouldContinue || m.closing.Load() {
+	if m.closing.Load() {
 		return
 	}
 	for workerID := lastWorkerID + 1; workerID <= minCount; workerID++ {
