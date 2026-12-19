@@ -186,28 +186,48 @@ type ATAPP_CRYPTO_KEY_EXCHANGE_TYPE int32
 
 const (
 	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_NONE ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 0
-	// golang 标准库只支持ECDH
+	// golang 标准库支持 ECDH (x25519/secp256r1/secp384r1/secp521r1) 以及 Go 1.24+ ML-KEM
 	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_X25519    ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 1 // x25519(TLS 1.3推荐)
 	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1 ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 2 // secp256r1, p-256
 	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1 ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 3 // secp384r1, p-384
 	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_SECP521R1 ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 4 // secp521r1, p-521
+	// 后量子纯 KEM 算法 (NIST FIPS 203 / ML-KEM)
+	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512  ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 11 // ML-KEM-512 (NIST Level 1)
+	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_768  ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 12 // ML-KEM-768 (NIST Level 3)
+	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_1024 ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 13 // ML-KEM-1024 (NIST Level 5)
+	// 后量子混合 KEM 算法 (TLS 1.3 Hybrid NamedGroup / RFC 10024)
+	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768     ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 21 // X25519MLKEM768 (ML-KEM-768 || X25519)
+	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768  ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 22 // SecP256r1MLKEM768 (P-256 || ML-KEM-768)
+	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024 ATAPP_CRYPTO_KEY_EXCHANGE_TYPE = 23 // SecP384r1MLKEM1024 (P-384 || ML-KEM-1024)
 )
 
 // Enum value maps for ATAPP_CRYPTO_KEY_EXCHANGE_TYPE.
 var (
 	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_name = map[int32]string{
-		0: "ATAPP_CRYPTO_KEY_EXCHANGE_NONE",
-		1: "ATAPP_CRYPTO_KEY_EXCHANGE_X25519",
-		2: "ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1",
-		3: "ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1",
-		4: "ATAPP_CRYPTO_KEY_EXCHANGE_SECP521R1",
+		0:  "ATAPP_CRYPTO_KEY_EXCHANGE_NONE",
+		1:  "ATAPP_CRYPTO_KEY_EXCHANGE_X25519",
+		2:  "ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1",
+		3:  "ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1",
+		4:  "ATAPP_CRYPTO_KEY_EXCHANGE_SECP521R1",
+		11: "ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512",
+		12: "ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_768",
+		13: "ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_1024",
+		21: "ATAPP_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768",
+		22: "ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768",
+		23: "ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024",
 	}
 	ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_value = map[string]int32{
-		"ATAPP_CRYPTO_KEY_EXCHANGE_NONE":      0,
-		"ATAPP_CRYPTO_KEY_EXCHANGE_X25519":    1,
-		"ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1": 2,
-		"ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1": 3,
-		"ATAPP_CRYPTO_KEY_EXCHANGE_SECP521R1": 4,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_NONE":                  0,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_X25519":                1,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1":             2,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1":             3,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_SECP521R1":             4,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512":            11,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_768":            12,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_1024":           13,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768":     21,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768":  22,
+		"ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024": 23,
 	}
 )
 
@@ -1119,6 +1139,166 @@ func (x *AtbusTopology) GetData() *AtbusTopologyData {
 	return nil
 }
 
+type AtbusAudpPermission struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	CredentialIndex uint64                 `protobuf:"varint,1,opt,name=credential_index,json=credentialIndex,proto3" json:"credential_index,omitempty"` // Zero-based index in access_tokens.
+	BusId           uint64                 `protobuf:"varint,2,opt,name=bus_id,json=busId,proto3" json:"bus_id,omitempty"`                               // Zero grants a temporary command client this identity.
+	Incoming        bool                   `protobuf:"varint,3,opt,name=incoming,proto3" json:"incoming,omitempty"`
+	Outgoing        bool                   `protobuf:"varint,4,opt,name=outgoing,proto3" json:"outgoing,omitempty"`
+	Commands        bool                   `protobuf:"varint,5,opt,name=commands,proto3" json:"commands,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *AtbusAudpPermission) Reset() {
+	*x = AtbusAudpPermission{}
+	mi := &file_atframe_atapp_conf_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AtbusAudpPermission) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AtbusAudpPermission) ProtoMessage() {}
+
+func (x *AtbusAudpPermission) ProtoReflect() protoreflect.Message {
+	mi := &file_atframe_atapp_conf_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AtbusAudpPermission.ProtoReflect.Descriptor instead.
+func (*AtbusAudpPermission) Descriptor() ([]byte, []int) {
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *AtbusAudpPermission) GetCredentialIndex() uint64 {
+	if x != nil {
+		return x.CredentialIndex
+	}
+	return 0
+}
+
+func (x *AtbusAudpPermission) GetBusId() uint64 {
+	if x != nil {
+		return x.BusId
+	}
+	return 0
+}
+
+func (x *AtbusAudpPermission) GetIncoming() bool {
+	if x != nil {
+		return x.Incoming
+	}
+	return false
+}
+
+func (x *AtbusAudpPermission) GetOutgoing() bool {
+	if x != nil {
+		return x.Outgoing
+	}
+	return false
+}
+
+func (x *AtbusAudpPermission) GetCommands() bool {
+	if x != nil {
+		return x.Commands
+	}
+	return false
+}
+
+type AtbusAudp struct {
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	Permissions          []*AtbusAudpPermission `protobuf:"bytes,1,rep,name=permissions,proto3" json:"permissions,omitempty"`
+	DisableSendCoalesce  bool                   `protobuf:"varint,2,opt,name=disable_send_coalesce,json=disableSendCoalesce,proto3" json:"disable_send_coalesce,omitempty"` // False enables small-packet coalescing without an extra wait.
+	RedundancyRatio      float64                `protobuf:"fixed64,3,opt,name=redundancy_ratio,json=redundancyRatio,proto3" json:"redundancy_ratio,omitempty"`              // Zero disables proactive duplicates and XOR repair.
+	MaxUdp               uint32                 `protobuf:"varint,4,opt,name=max_udp,json=maxUdp,proto3" json:"max_udp,omitempty"`                                          // UDP payload bytes. Zero uses the address family's default.
+	DisabledModes        uint32                 `protobuf:"varint,5,opt,name=disabled_modes,json=disabledModes,proto3" json:"disabled_modes,omitempty"`                     // Bit N disables registration flags=N. Zero allows all four modes.
+	CombinedRegistration bool                   `protobuf:"varint,6,opt,name=combined_registration,json=combinedRegistration,proto3" json:"combined_registration,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *AtbusAudp) Reset() {
+	*x = AtbusAudp{}
+	mi := &file_atframe_atapp_conf_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AtbusAudp) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AtbusAudp) ProtoMessage() {}
+
+func (x *AtbusAudp) ProtoReflect() protoreflect.Message {
+	mi := &file_atframe_atapp_conf_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AtbusAudp.ProtoReflect.Descriptor instead.
+func (*AtbusAudp) Descriptor() ([]byte, []int) {
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *AtbusAudp) GetPermissions() []*AtbusAudpPermission {
+	if x != nil {
+		return x.Permissions
+	}
+	return nil
+}
+
+func (x *AtbusAudp) GetDisableSendCoalesce() bool {
+	if x != nil {
+		return x.DisableSendCoalesce
+	}
+	return false
+}
+
+func (x *AtbusAudp) GetRedundancyRatio() float64 {
+	if x != nil {
+		return x.RedundancyRatio
+	}
+	return 0
+}
+
+func (x *AtbusAudp) GetMaxUdp() uint32 {
+	if x != nil {
+		return x.MaxUdp
+	}
+	return 0
+}
+
+func (x *AtbusAudp) GetDisabledModes() uint32 {
+	if x != nil {
+		return x.DisabledModes
+	}
+	return 0
+}
+
+func (x *AtbusAudp) GetCombinedRegistration() bool {
+	if x != nil {
+		return x.CombinedRegistration
+	}
+	return false
+}
+
 type AtbusConfigure struct {
 	state                protoimpl.MessageState `protogen:"open.v1"`
 	Listen               []string               `protobuf:"bytes,101,rep,name=listen,proto3" json:"listen,omitempty"`
@@ -1147,13 +1327,14 @@ type AtbusConfigure struct {
 	SendBufferNumber       uint64               `protobuf:"varint,305,opt,name=send_buffer_number,json=sendBufferNumber,proto3" json:"send_buffer_number,omitempty"`
 	Crypto                 *AtbusCrypto         `protobuf:"bytes,401,opt,name=crypto,proto3" json:"crypto,omitempty"`
 	Compression            *AtbusCompression    `protobuf:"bytes,402,opt,name=compression,proto3" json:"compression,omitempty"`
+	Audp                   *AtbusAudp           `protobuf:"bytes,403,opt,name=audp,proto3" json:"audp,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
 
 func (x *AtbusConfigure) Reset() {
 	*x = AtbusConfigure{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[11]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1165,7 +1346,7 @@ func (x *AtbusConfigure) String() string {
 func (*AtbusConfigure) ProtoMessage() {}
 
 func (x *AtbusConfigure) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[11]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1178,7 +1359,7 @@ func (x *AtbusConfigure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtbusConfigure.ProtoReflect.Descriptor instead.
 func (*AtbusConfigure) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{11}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *AtbusConfigure) GetListen() []string {
@@ -1356,6 +1537,13 @@ func (x *AtbusConfigure) GetCompression() *AtbusCompression {
 	return nil
 }
 
+func (x *AtbusConfigure) GetAudp() *AtbusAudp {
+	if x != nil {
+		return x.Audp
+	}
+	return nil
+}
+
 type AtappTimer struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	StopTimeout        *durationpb.Duration   `protobuf:"bytes,1,opt,name=stop_timeout,json=stopTimeout,proto3" json:"stop_timeout,omitempty"`
@@ -1374,7 +1562,7 @@ type AtappTimer struct {
 
 func (x *AtappTimer) Reset() {
 	*x = AtappTimer{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[12]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1386,7 +1574,7 @@ func (x *AtappTimer) String() string {
 func (*AtappTimer) ProtoMessage() {}
 
 func (x *AtappTimer) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[12]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1399,7 +1587,7 @@ func (x *AtappTimer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappTimer.ProtoReflect.Descriptor instead.
 func (*AtappTimer) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{12}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *AtappTimer) GetStopTimeout() *durationpb.Duration {
@@ -1482,7 +1670,7 @@ type AtappLogLevelRange struct {
 
 func (x *AtappLogLevelRange) Reset() {
 	*x = AtappLogLevelRange{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[13]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1494,7 +1682,7 @@ func (x *AtappLogLevelRange) String() string {
 func (*AtappLogLevelRange) ProtoMessage() {}
 
 func (x *AtappLogLevelRange) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[13]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1507,7 +1695,7 @@ func (x *AtappLogLevelRange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappLogLevelRange.ProtoReflect.Descriptor instead.
 func (*AtappLogLevelRange) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{13}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *AtappLogLevelRange) GetMin() string {
@@ -1534,7 +1722,7 @@ type AtappLogSinkFileRotate struct {
 
 func (x *AtappLogSinkFileRotate) Reset() {
 	*x = AtappLogSinkFileRotate{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[14]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1546,7 +1734,7 @@ func (x *AtappLogSinkFileRotate) String() string {
 func (*AtappLogSinkFileRotate) ProtoMessage() {}
 
 func (x *AtappLogSinkFileRotate) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[14]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1559,7 +1747,7 @@ func (x *AtappLogSinkFileRotate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappLogSinkFileRotate.ProtoReflect.Descriptor instead.
 func (*AtappLogSinkFileRotate) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{14}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *AtappLogSinkFileRotate) GetSize() uint64 {
@@ -1589,7 +1777,7 @@ type AtappLogSinkFile struct {
 
 func (x *AtappLogSinkFile) Reset() {
 	*x = AtappLogSinkFile{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[15]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1601,7 +1789,7 @@ func (x *AtappLogSinkFile) String() string {
 func (*AtappLogSinkFile) ProtoMessage() {}
 
 func (x *AtappLogSinkFile) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[15]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1614,7 +1802,7 @@ func (x *AtappLogSinkFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappLogSinkFile.ProtoReflect.Descriptor instead.
 func (*AtappLogSinkFile) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{15}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *AtappLogSinkFile) GetFile() string {
@@ -1660,7 +1848,7 @@ type AtappLogSinkStd struct {
 
 func (x *AtappLogSinkStd) Reset() {
 	*x = AtappLogSinkStd{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[16]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1672,7 +1860,7 @@ func (x *AtappLogSinkStd) String() string {
 func (*AtappLogSinkStd) ProtoMessage() {}
 
 func (x *AtappLogSinkStd) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[16]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1685,7 +1873,7 @@ func (x *AtappLogSinkStd) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappLogSinkStd.ProtoReflect.Descriptor instead.
 func (*AtappLogSinkStd) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{16}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{18}
 }
 
 type AtappLogSinkSyslog struct {
@@ -1699,7 +1887,7 @@ type AtappLogSinkSyslog struct {
 
 func (x *AtappLogSinkSyslog) Reset() {
 	*x = AtappLogSinkSyslog{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[17]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1711,7 +1899,7 @@ func (x *AtappLogSinkSyslog) String() string {
 func (*AtappLogSinkSyslog) ProtoMessage() {}
 
 func (x *AtappLogSinkSyslog) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[17]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1724,7 +1912,7 @@ func (x *AtappLogSinkSyslog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappLogSinkSyslog.ProtoReflect.Descriptor instead.
 func (*AtappLogSinkSyslog) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{17}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *AtappLogSinkSyslog) GetIdent() string {
@@ -1766,7 +1954,7 @@ type AtappLogSink struct {
 
 func (x *AtappLogSink) Reset() {
 	*x = AtappLogSink{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[18]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1778,7 +1966,7 @@ func (x *AtappLogSink) String() string {
 func (*AtappLogSink) ProtoMessage() {}
 
 func (x *AtappLogSink) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[18]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1791,7 +1979,7 @@ func (x *AtappLogSink) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappLogSink.ProtoReflect.Descriptor instead.
 func (*AtappLogSink) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{18}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *AtappLogSink) GetType() string {
@@ -1899,7 +2087,7 @@ type AtappLogCategory struct {
 
 func (x *AtappLogCategory) Reset() {
 	*x = AtappLogCategory{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[19]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1911,7 +2099,7 @@ func (x *AtappLogCategory) String() string {
 func (*AtappLogCategory) ProtoMessage() {}
 
 func (x *AtappLogCategory) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[19]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1924,7 +2112,7 @@ func (x *AtappLogCategory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappLogCategory.ProtoReflect.Descriptor instead.
 func (*AtappLogCategory) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{19}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *AtappLogCategory) GetIndex() int32 {
@@ -1974,7 +2162,7 @@ type AtappLog struct {
 
 func (x *AtappLog) Reset() {
 	*x = AtappLog{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[20]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1986,7 +2174,7 @@ func (x *AtappLog) String() string {
 func (*AtappLog) ProtoMessage() {}
 
 func (x *AtappLog) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[20]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1999,7 +2187,7 @@ func (x *AtappLog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappLog.ProtoReflect.Descriptor instead.
 func (*AtappLog) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{20}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *AtappLog) GetLevel() string {
@@ -2032,7 +2220,7 @@ type AtappEtcdLogExtend struct {
 
 func (x *AtappEtcdLogExtend) Reset() {
 	*x = AtappEtcdLogExtend{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[21]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2044,7 +2232,7 @@ func (x *AtappEtcdLogExtend) String() string {
 func (*AtappEtcdLogExtend) ProtoMessage() {}
 
 func (x *AtappEtcdLogExtend) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[21]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2057,7 +2245,7 @@ func (x *AtappEtcdLogExtend) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappEtcdLogExtend.ProtoReflect.Descriptor instead.
 func (*AtappEtcdLogExtend) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{21}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *AtappEtcdLogExtend) GetStartupLevel() string {
@@ -2083,7 +2271,7 @@ type AtappEtcdHttp struct {
 
 func (x *AtappEtcdHttp) Reset() {
 	*x = AtappEtcdHttp{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[22]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2095,7 +2283,7 @@ func (x *AtappEtcdHttp) String() string {
 func (*AtappEtcdHttp) ProtoMessage() {}
 
 func (x *AtappEtcdHttp) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[22]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2108,7 +2296,7 @@ func (x *AtappEtcdHttp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappEtcdHttp.ProtoReflect.Descriptor instead.
 func (*AtappEtcdHttp) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{22}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *AtappEtcdHttp) GetDebug() bool {
@@ -2179,7 +2367,7 @@ type AtappEtcdSsl struct {
 
 func (x *AtappEtcdSsl) Reset() {
 	*x = AtappEtcdSsl{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[23]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2191,7 +2379,7 @@ func (x *AtappEtcdSsl) String() string {
 func (*AtappEtcdSsl) ProtoMessage() {}
 
 func (x *AtappEtcdSsl) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[23]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2204,7 +2392,7 @@ func (x *AtappEtcdSsl) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappEtcdSsl.ProtoReflect.Descriptor instead.
 func (*AtappEtcdSsl) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{23}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *AtappEtcdSsl) GetEnableAlpn() bool {
@@ -2337,7 +2525,7 @@ type AtappEtcdCluster struct {
 
 func (x *AtappEtcdCluster) Reset() {
 	*x = AtappEtcdCluster{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[24]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2349,7 +2537,7 @@ func (x *AtappEtcdCluster) String() string {
 func (*AtappEtcdCluster) ProtoMessage() {}
 
 func (x *AtappEtcdCluster) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[24]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2362,7 +2550,7 @@ func (x *AtappEtcdCluster) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappEtcdCluster.ProtoReflect.Descriptor instead.
 func (*AtappEtcdCluster) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{24}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *AtappEtcdCluster) GetAutoUpdate() bool {
@@ -2398,7 +2586,7 @@ type AtappEtcdKeepalive struct {
 
 func (x *AtappEtcdKeepalive) Reset() {
 	*x = AtappEtcdKeepalive{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[25]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2410,7 +2598,7 @@ func (x *AtappEtcdKeepalive) String() string {
 func (*AtappEtcdKeepalive) ProtoMessage() {}
 
 func (x *AtappEtcdKeepalive) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[25]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2423,7 +2611,7 @@ func (x *AtappEtcdKeepalive) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappEtcdKeepalive.ProtoReflect.Descriptor instead.
 func (*AtappEtcdKeepalive) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{25}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *AtappEtcdKeepalive) GetEnabled() bool {
@@ -2467,7 +2655,7 @@ type AtappEtcdRequest struct {
 
 func (x *AtappEtcdRequest) Reset() {
 	*x = AtappEtcdRequest{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[26]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2479,7 +2667,7 @@ func (x *AtappEtcdRequest) String() string {
 func (*AtappEtcdRequest) ProtoMessage() {}
 
 func (x *AtappEtcdRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[26]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2492,7 +2680,7 @@ func (x *AtappEtcdRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappEtcdRequest.ProtoReflect.Descriptor instead.
 func (*AtappEtcdRequest) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{26}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *AtappEtcdRequest) GetTimeout() *durationpb.Duration {
@@ -2540,7 +2728,7 @@ type AtappEtcdInit struct {
 
 func (x *AtappEtcdInit) Reset() {
 	*x = AtappEtcdInit{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[27]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2552,7 +2740,7 @@ func (x *AtappEtcdInit) String() string {
 func (*AtappEtcdInit) ProtoMessage() {}
 
 func (x *AtappEtcdInit) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[27]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2565,7 +2753,7 @@ func (x *AtappEtcdInit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappEtcdInit.ProtoReflect.Descriptor instead.
 func (*AtappEtcdInit) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{27}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *AtappEtcdInit) GetTimeout() *durationpb.Duration {
@@ -2596,7 +2784,7 @@ type AtappEtcdWatcher struct {
 
 func (x *AtappEtcdWatcher) Reset() {
 	*x = AtappEtcdWatcher{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[28]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2608,7 +2796,7 @@ func (x *AtappEtcdWatcher) String() string {
 func (*AtappEtcdWatcher) ProtoMessage() {}
 
 func (x *AtappEtcdWatcher) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[28]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2621,7 +2809,7 @@ func (x *AtappEtcdWatcher) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappEtcdWatcher.ProtoReflect.Descriptor instead.
 func (*AtappEtcdWatcher) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{28}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *AtappEtcdWatcher) GetEnabled() bool {
@@ -2686,7 +2874,7 @@ type AtappEtcd struct {
 
 func (x *AtappEtcd) Reset() {
 	*x = AtappEtcd{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[29]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2698,7 +2886,7 @@ func (x *AtappEtcd) String() string {
 func (*AtappEtcd) ProtoMessage() {}
 
 func (x *AtappEtcd) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[29]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2711,7 +2899,7 @@ func (x *AtappEtcd) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappEtcd.ProtoReflect.Descriptor instead.
 func (*AtappEtcd) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{29}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *AtappEtcd) GetEnable() bool {
@@ -2813,7 +3001,7 @@ type AtappWorkerScaling struct {
 
 func (x *AtappWorkerScaling) Reset() {
 	*x = AtappWorkerScaling{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[30]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2825,7 +3013,7 @@ func (x *AtappWorkerScaling) String() string {
 func (*AtappWorkerScaling) ProtoMessage() {}
 
 func (x *AtappWorkerScaling) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[30]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2838,7 +3026,7 @@ func (x *AtappWorkerScaling) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappWorkerScaling.ProtoReflect.Descriptor instead.
 func (*AtappWorkerScaling) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{30}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *AtappWorkerScaling) GetScalingUpStabilizationWindow() *durationpb.Duration {
@@ -2905,7 +3093,7 @@ type AtappWorkerPool struct {
 
 func (x *AtappWorkerPool) Reset() {
 	*x = AtappWorkerPool{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[31]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2917,7 +3105,7 @@ func (x *AtappWorkerPool) String() string {
 func (*AtappWorkerPool) ProtoMessage() {}
 
 func (x *AtappWorkerPool) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[31]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2930,7 +3118,7 @@ func (x *AtappWorkerPool) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappWorkerPool.ProtoReflect.Descriptor instead.
 func (*AtappWorkerPool) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{31}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *AtappWorkerPool) GetQueueSize() uint32 {
@@ -2990,7 +3178,7 @@ type AtappGrpcStubOptions struct {
 
 func (x *AtappGrpcStubOptions) Reset() {
 	*x = AtappGrpcStubOptions{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[32]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3002,7 +3190,7 @@ func (x *AtappGrpcStubOptions) String() string {
 func (*AtappGrpcStubOptions) ProtoMessage() {}
 
 func (x *AtappGrpcStubOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[32]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3015,7 +3203,7 @@ func (x *AtappGrpcStubOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappGrpcStubOptions.ProtoReflect.Descriptor instead.
 func (*AtappGrpcStubOptions) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{32}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{34}
 }
 
 type AtappGrpcCredentialsOptions struct {
@@ -3030,7 +3218,7 @@ type AtappGrpcCredentialsOptions struct {
 
 func (x *AtappGrpcCredentialsOptions) Reset() {
 	*x = AtappGrpcCredentialsOptions{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[33]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3042,7 +3230,7 @@ func (x *AtappGrpcCredentialsOptions) String() string {
 func (*AtappGrpcCredentialsOptions) ProtoMessage() {}
 
 func (x *AtappGrpcCredentialsOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[33]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3055,7 +3243,7 @@ func (x *AtappGrpcCredentialsOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappGrpcCredentialsOptions.ProtoReflect.Descriptor instead.
 func (*AtappGrpcCredentialsOptions) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{33}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *AtappGrpcCredentialsOptions) GetInsecure() bool {
@@ -3096,7 +3284,7 @@ type AtappGrpc struct {
 
 func (x *AtappGrpc) Reset() {
 	*x = AtappGrpc{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[34]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3108,7 +3296,7 @@ func (x *AtappGrpc) String() string {
 func (*AtappGrpc) ProtoMessage() {}
 
 func (x *AtappGrpc) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[34]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3121,7 +3309,7 @@ func (x *AtappGrpc) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappGrpc.ProtoReflect.Descriptor instead.
 func (*AtappGrpc) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{34}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *AtappGrpc) GetSsl() *AtappGrpcCredentialsOptions {
@@ -3160,7 +3348,7 @@ type AtappMetadata struct {
 
 func (x *AtappMetadata) Reset() {
 	*x = AtappMetadata{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[35]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3172,7 +3360,7 @@ func (x *AtappMetadata) String() string {
 func (*AtappMetadata) ProtoMessage() {}
 
 func (x *AtappMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[35]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3185,7 +3373,7 @@ func (x *AtappMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappMetadata.ProtoReflect.Descriptor instead.
 func (*AtappMetadata) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{35}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *AtappMetadata) GetApiVersion() string {
@@ -3249,7 +3437,7 @@ type AtappRuntimeSpec struct {
 
 func (x *AtappRuntimeSpec) Reset() {
 	*x = AtappRuntimeSpec{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[36]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3261,7 +3449,7 @@ func (x *AtappRuntimeSpec) String() string {
 func (*AtappRuntimeSpec) ProtoMessage() {}
 
 func (x *AtappRuntimeSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[36]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3274,7 +3462,7 @@ func (x *AtappRuntimeSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappRuntimeSpec.ProtoReflect.Descriptor instead.
 func (*AtappRuntimeSpec) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{36}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *AtappRuntimeSpec) GetServiceAccountName() string {
@@ -3307,7 +3495,7 @@ type AtappRuntimeStatus struct {
 
 func (x *AtappRuntimeStatus) Reset() {
 	*x = AtappRuntimeStatus{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[37]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3319,7 +3507,7 @@ func (x *AtappRuntimeStatus) String() string {
 func (*AtappRuntimeStatus) ProtoMessage() {}
 
 func (x *AtappRuntimeStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[37]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3332,7 +3520,7 @@ func (x *AtappRuntimeStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappRuntimeStatus.ProtoReflect.Descriptor instead.
 func (*AtappRuntimeStatus) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{37}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *AtappRuntimeStatus) GetHostIp() string {
@@ -3373,7 +3561,7 @@ type AtappRuntime struct {
 
 func (x *AtappRuntime) Reset() {
 	*x = AtappRuntime{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[38]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3385,7 +3573,7 @@ func (x *AtappRuntime) String() string {
 func (*AtappRuntime) ProtoMessage() {}
 
 func (x *AtappRuntime) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[38]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3398,7 +3586,7 @@ func (x *AtappRuntime) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappRuntime.ProtoReflect.Descriptor instead.
 func (*AtappRuntime) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{38}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *AtappRuntime) GetSpec() *AtappRuntimeSpec {
@@ -3425,7 +3613,7 @@ type AtappResourceGroup struct {
 
 func (x *AtappResourceGroup) Reset() {
 	*x = AtappResourceGroup{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[39]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3437,7 +3625,7 @@ func (x *AtappResourceGroup) String() string {
 func (*AtappResourceGroup) ProtoMessage() {}
 
 func (x *AtappResourceGroup) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[39]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3450,7 +3638,7 @@ func (x *AtappResourceGroup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappResourceGroup.ProtoReflect.Descriptor instead.
 func (*AtappResourceGroup) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{39}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *AtappResourceGroup) GetCpu() uint64 {
@@ -3477,7 +3665,7 @@ type AtappResource struct {
 
 func (x *AtappResource) Reset() {
 	*x = AtappResource{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[40]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3489,7 +3677,7 @@ func (x *AtappResource) String() string {
 func (*AtappResource) ProtoMessage() {}
 
 func (x *AtappResource) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[40]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3502,7 +3690,7 @@ func (x *AtappResource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappResource.ProtoReflect.Descriptor instead.
 func (*AtappResource) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{40}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *AtappResource) GetLimits() *AtappResourceGroup {
@@ -3529,7 +3717,7 @@ type AtappDebug struct {
 
 func (x *AtappDebug) Reset() {
 	*x = AtappDebug{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[41]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3541,7 +3729,7 @@ func (x *AtappDebug) String() string {
 func (*AtappDebug) ProtoMessage() {}
 
 func (x *AtappDebug) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[41]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3554,7 +3742,7 @@ func (x *AtappDebug) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappDebug.ProtoReflect.Descriptor instead.
 func (*AtappDebug) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{41}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *AtappDebug) GetWindowsMinidumpPath() string {
@@ -3603,7 +3791,7 @@ type AtappConfigure struct {
 
 func (x *AtappConfigure) Reset() {
 	*x = AtappConfigure{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[42]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3615,7 +3803,7 @@ func (x *AtappConfigure) String() string {
 func (*AtappConfigure) ProtoMessage() {}
 
 func (x *AtappConfigure) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[42]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3628,7 +3816,7 @@ func (x *AtappConfigure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappConfigure.ProtoReflect.Descriptor instead.
 func (*AtappConfigure) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{42}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *AtappConfigure) GetId() string {
@@ -3759,7 +3947,7 @@ type AtappDiscoveryRuntime struct {
 
 func (x *AtappDiscoveryRuntime) Reset() {
 	*x = AtappDiscoveryRuntime{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[43]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3771,7 +3959,7 @@ func (x *AtappDiscoveryRuntime) String() string {
 func (*AtappDiscoveryRuntime) ProtoMessage() {}
 
 func (x *AtappDiscoveryRuntime) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[43]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3784,7 +3972,7 @@ func (x *AtappDiscoveryRuntime) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappDiscoveryRuntime.ProtoReflect.Descriptor instead.
 func (*AtappDiscoveryRuntime) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{43}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *AtappDiscoveryRuntime) GetStatefulPodIndex() int32 {
@@ -3821,7 +4009,7 @@ type AtappDiscovery struct {
 
 func (x *AtappDiscovery) Reset() {
 	*x = AtappDiscovery{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[44]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3833,7 +4021,7 @@ func (x *AtappDiscovery) String() string {
 func (*AtappDiscovery) ProtoMessage() {}
 
 func (x *AtappDiscovery) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[44]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3846,7 +4034,7 @@ func (x *AtappDiscovery) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappDiscovery.ProtoReflect.Descriptor instead.
 func (*AtappDiscovery) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{44}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *AtappDiscovery) GetId() uint64 {
@@ -3984,7 +4172,7 @@ type AtappTopologyInfo struct {
 
 func (x *AtappTopologyInfo) Reset() {
 	*x = AtappTopologyInfo{}
-	mi := &file_atframe_atapp_conf_proto_msgTypes[45]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3996,7 +4184,7 @@ func (x *AtappTopologyInfo) String() string {
 func (*AtappTopologyInfo) ProtoMessage() {}
 
 func (x *AtappTopologyInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_atframe_atapp_conf_proto_msgTypes[45]
+	mi := &file_atframe_atapp_conf_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4009,7 +4197,7 @@ func (x *AtappTopologyInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AtappTopologyInfo.ProtoReflect.Descriptor instead.
 func (*AtappTopologyInfo) Descriptor() ([]byte, []int) {
-	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{45}
+	return file_atframe_atapp_conf_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *AtappTopologyInfo) GetId() uint64 {
@@ -4168,7 +4356,21 @@ const file_atframe_atapp_conf_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9a\x01\n" +
 	"\x0eatbus_topology\x12C\n" +
 	"\x04rule\x18\x01 \x01(\v2/.atframework.atapp.protocol.atbus_topology_ruleR\x04rule\x12C\n" +
-	"\x04data\x18\x02 \x01(\v2/.atframework.atapp.protocol.atbus_topology_dataR\x04data\"\xf2\v\n" +
+	"\x04data\x18\x02 \x01(\v2/.atframework.atapp.protocol.atbus_topology_dataR\x04data\"\xad\x01\n" +
+	"\x15atbus_audp_permission\x12)\n" +
+	"\x10credential_index\x18\x01 \x01(\x04R\x0fcredentialIndex\x12\x15\n" +
+	"\x06bus_id\x18\x02 \x01(\x04R\x05busId\x12\x1a\n" +
+	"\bincoming\x18\x03 \x01(\bR\bincoming\x12\x1a\n" +
+	"\boutgoing\x18\x04 \x01(\bR\boutgoing\x12\x1a\n" +
+	"\bcommands\x18\x05 \x01(\bR\bcommands\"\xb5\x02\n" +
+	"\n" +
+	"atbus_audp\x12S\n" +
+	"\vpermissions\x18\x01 \x03(\v21.atframework.atapp.protocol.atbus_audp_permissionR\vpermissions\x122\n" +
+	"\x15disable_send_coalesce\x18\x02 \x01(\bR\x13disableSendCoalesce\x12)\n" +
+	"\x10redundancy_ratio\x18\x03 \x01(\x01R\x0fredundancyRatio\x12\x17\n" +
+	"\amax_udp\x18\x04 \x01(\rR\x06maxUdp\x12%\n" +
+	"\x0edisabled_modes\x18\x05 \x01(\rR\rdisabledModes\x123\n" +
+	"\x15combined_registration\x18\x06 \x01(\bR\x14combinedRegistration\"\xaf\f\n" +
 	"\x0fatbus_configure\x12\x1e\n" +
 	"\x06listen\x18e \x03(\tB\x06\xb2\xcc\x01\x020\x01R\x06listen\x12\x1c\n" +
 	"\x05proxy\x18g \x01(\tB\x06\xb2\xcc\x01\x020\x01R\x05proxy\x12)\n" +
@@ -4210,7 +4412,8 @@ const file_atframe_atapp_conf_proto_rawDesc = "" +
 	"\x10send_buffer_size\x18\xb0\x02 \x01(\x04B\x06\xb2\xcc\x01\x02 \x01R\x0esendBufferSize\x12-\n" +
 	"\x12send_buffer_number\x18\xb1\x02 \x01(\x04R\x10sendBufferNumber\x12A\n" +
 	"\x06crypto\x18\x91\x03 \x01(\v2(.atframework.atapp.protocol.atbus_cryptoR\x06crypto\x12P\n" +
-	"\vcompression\x18\x92\x03 \x01(\v2-.atframework.atapp.protocol.atbus_compressionR\vcompression\"\xaf\x06\n" +
+	"\vcompression\x18\x92\x03 \x01(\v2-.atframework.atapp.protocol.atbus_compressionR\vcompression\x12;\n" +
+	"\x04audp\x18\x93\x03 \x01(\v2&.atframework.atapp.protocol.atbus_audpR\x04audp\"\xaf\x06\n" +
 	"\vatapp_timer\x12G\n" +
 	"\fstop_timeout\x18\x01 \x01(\v2\x19.google.protobuf.DurationB\t\xb2\xcc\x01\x05\n" +
 	"\x0310sR\vstopTimeout\x12K\n" +
@@ -4533,7 +4736,7 @@ const file_atframe_atapp_conf_proto_rawDesc = "" +
 	"-ATAPP_CRYPTO_ALGORITHM_CHACHA20_POLY1305_IETF\x10 \x1a\x1c\xb2\xcc\x01\x18\n" +
 	"\x16chacha20-poly1305-ietf\x12Q\n" +
 	".ATAPP_CRYPTO_ALGORITHM_XCHACHA20_POLY1305_IETF\x10!\x1a\x1d\xb2\xcc\x01\x19\n" +
-	"\x17xchacha20-poly1305-ietf*\xc7\x02\n" +
+	"\x17xchacha20-poly1305-ietf*\xbb\a\n" +
 	"\x1eATAPP_CRYPTO_KEY_EXCHANGE_TYPE\x12.\n" +
 	"\x1eATAPP_CRYPTO_KEY_EXCHANGE_NONE\x10\x00\x1a\n" +
 	"\xb2\xcc\x01\x06\n" +
@@ -4548,7 +4751,37 @@ const file_atframe_atapp_conf_proto_rawDesc = "" +
 	"\tsecp384r1\x12?\n" +
 	"#ATAPP_CRYPTO_KEY_EXCHANGE_SECP521R1\x10\x04\x1a\x16\xb2\xcc\x01\x12\n" +
 	"\x05p-521\n" +
-	"\tsecp521r1*\xa1\x02\n" +
+	"\tsecp521r1\x12P\n" +
+	"$ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512\x10\v\x1a&\xb2\xcc\x01\"\n" +
+	"\n" +
+	"ml-kem-512\n" +
+	"\bmlkem512\n" +
+	"\n" +
+	"ml_kem_512\x12P\n" +
+	"$ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_768\x10\f\x1a&\xb2\xcc\x01\"\n" +
+	"\n" +
+	"ml-kem-768\n" +
+	"\bmlkem768\n" +
+	"\n" +
+	"ml_kem_768\x12T\n" +
+	"%ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_1024\x10\r\x1a)\xb2\xcc\x01%\n" +
+	"\vml-kem-1024\n" +
+	"\tmlkem1024\n" +
+	"\vml_kem_1024\x12k\n" +
+	"+ATAPP_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768\x10\x15\x1a:\xb2\xcc\x016\n" +
+	"\x0ex25519mlkem768\n" +
+	"\x11x25519-ml-kem-768\n" +
+	"\x11x25519_ml_kem_768\x12\x81\x01\n" +
+	".ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768\x10\x16\x1aM\xb2\xcc\x01I\n" +
+	"\x11secp256r1mlkem768\n" +
+	"\x14secp256r1-ml-kem-768\n" +
+	"\x10p-256-ml-kem-768\n" +
+	"\fp256mlkem768\x12\x86\x01\n" +
+	"/ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024\x10\x17\x1aQ\xb2\xcc\x01M\n" +
+	"\x12secp384r1mlkem1024\n" +
+	"\x15secp384r1-ml-kem-1024\n" +
+	"\x11p-384-ml-kem-1024\n" +
+	"\rp384mlkem1024*\xa1\x02\n" +
 	" ATAPP_COMPRESSION_ALGORITHM_TYPE\x120\n" +
 	" ATAPP_COMPRESSION_ALGORITHM_NONE\x10\x00\x1a\n" +
 	"\xb2\xcc\x01\x06\n" +
@@ -4605,7 +4838,7 @@ func file_atframe_atapp_conf_proto_rawDescGZIP() []byte {
 }
 
 var file_atframe_atapp_conf_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_atframe_atapp_conf_proto_msgTypes = make([]protoimpl.MessageInfo, 51)
+var file_atframe_atapp_conf_proto_msgTypes = make([]protoimpl.MessageInfo, 53)
 var file_atframe_atapp_conf_proto_goTypes = []any{
 	(ATAPP_ACCESS_DATA_ALGORITHM_TYPE)(0),     // 0: atframework.atapp.protocol.ATAPP_ACCESS_DATA_ALGORITHM_TYPE
 	(ATAPP_CRYPTO_KDF_TYPE)(0),                // 1: atframework.atapp.protocol.ATAPP_CRYPTO_KDF_TYPE
@@ -4625,155 +4858,159 @@ var file_atframe_atapp_conf_proto_goTypes = []any{
 	(*AtbusTopologyRule)(nil),                 // 15: atframework.atapp.protocol.atbus_topology_rule
 	(*AtbusTopologyData)(nil),                 // 16: atframework.atapp.protocol.atbus_topology_data
 	(*AtbusTopology)(nil),                     // 17: atframework.atapp.protocol.atbus_topology
-	(*AtbusConfigure)(nil),                    // 18: atframework.atapp.protocol.atbus_configure
-	(*AtappTimer)(nil),                        // 19: atframework.atapp.protocol.atapp_timer
-	(*AtappLogLevelRange)(nil),                // 20: atframework.atapp.protocol.atapp_log_level_range
-	(*AtappLogSinkFileRotate)(nil),            // 21: atframework.atapp.protocol.atapp_log_sink_file_rotate
-	(*AtappLogSinkFile)(nil),                  // 22: atframework.atapp.protocol.atapp_log_sink_file
-	(*AtappLogSinkStd)(nil),                   // 23: atframework.atapp.protocol.atapp_log_sink_std
-	(*AtappLogSinkSyslog)(nil),                // 24: atframework.atapp.protocol.atapp_log_sink_syslog
-	(*AtappLogSink)(nil),                      // 25: atframework.atapp.protocol.atapp_log_sink
-	(*AtappLogCategory)(nil),                  // 26: atframework.atapp.protocol.atapp_log_category
-	(*AtappLog)(nil),                          // 27: atframework.atapp.protocol.atapp_log
-	(*AtappEtcdLogExtend)(nil),                // 28: atframework.atapp.protocol.atapp_etcd_log_extend
-	(*AtappEtcdHttp)(nil),                     // 29: atframework.atapp.protocol.atapp_etcd_http
-	(*AtappEtcdSsl)(nil),                      // 30: atframework.atapp.protocol.atapp_etcd_ssl
-	(*AtappEtcdCluster)(nil),                  // 31: atframework.atapp.protocol.atapp_etcd_cluster
-	(*AtappEtcdKeepalive)(nil),                // 32: atframework.atapp.protocol.atapp_etcd_keepalive
-	(*AtappEtcdRequest)(nil),                  // 33: atframework.atapp.protocol.atapp_etcd_request
-	(*AtappEtcdInit)(nil),                     // 34: atframework.atapp.protocol.atapp_etcd_init
-	(*AtappEtcdWatcher)(nil),                  // 35: atframework.atapp.protocol.atapp_etcd_watcher
-	(*AtappEtcd)(nil),                         // 36: atframework.atapp.protocol.atapp_etcd
-	(*AtappWorkerScaling)(nil),                // 37: atframework.atapp.protocol.atapp_worker_scaling
-	(*AtappWorkerPool)(nil),                   // 38: atframework.atapp.protocol.atapp_worker_pool
-	(*AtappGrpcStubOptions)(nil),              // 39: atframework.atapp.protocol.atapp_grpc_stub_options
-	(*AtappGrpcCredentialsOptions)(nil),       // 40: atframework.atapp.protocol.atapp_grpc_credentials_options
-	(*AtappGrpc)(nil),                         // 41: atframework.atapp.protocol.atapp_grpc
-	(*AtappMetadata)(nil),                     // 42: atframework.atapp.protocol.atapp_metadata
-	(*AtappRuntimeSpec)(nil),                  // 43: atframework.atapp.protocol.atapp_runtime_spec
-	(*AtappRuntimeStatus)(nil),                // 44: atframework.atapp.protocol.atapp_runtime_status
-	(*AtappRuntime)(nil),                      // 45: atframework.atapp.protocol.atapp_runtime
-	(*AtappResourceGroup)(nil),                // 46: atframework.atapp.protocol.atapp_resource_group
-	(*AtappResource)(nil),                     // 47: atframework.atapp.protocol.atapp_resource
-	(*AtappDebug)(nil),                        // 48: atframework.atapp.protocol.atapp_debug
-	(*AtappConfigure)(nil),                    // 49: atframework.atapp.protocol.atapp_configure
-	(*AtappDiscoveryRuntime)(nil),             // 50: atframework.atapp.protocol.atapp_discovery_runtime
-	(*AtappDiscovery)(nil),                    // 51: atframework.atapp.protocol.atapp_discovery
-	(*AtappTopologyInfo)(nil),                 // 52: atframework.atapp.protocol.atapp_topology_info
-	nil,                                       // 53: atframework.atapp.protocol.atapp_gateway.MatchLabelsEntry
-	nil,                                       // 54: atframework.atapp.protocol.atbus_topology_rule.MatchLabelEntry
-	nil,                                       // 55: atframework.atapp.protocol.atbus_topology_data.LabelEntry
-	nil,                                       // 56: atframework.atapp.protocol.atapp_log_sink.UnresolvedKeyValuesEntry
-	nil,                                       // 57: atframework.atapp.protocol.atapp_metadata.LabelsEntry
-	(*durationpb.Duration)(nil),               // 58: google.protobuf.Duration
-	(*descriptorpb.FieldOptions)(nil),         // 59: google.protobuf.FieldOptions
-	(*descriptorpb.EnumValueOptions)(nil),     // 60: google.protobuf.EnumValueOptions
+	(*AtbusAudpPermission)(nil),               // 18: atframework.atapp.protocol.atbus_audp_permission
+	(*AtbusAudp)(nil),                         // 19: atframework.atapp.protocol.atbus_audp
+	(*AtbusConfigure)(nil),                    // 20: atframework.atapp.protocol.atbus_configure
+	(*AtappTimer)(nil),                        // 21: atframework.atapp.protocol.atapp_timer
+	(*AtappLogLevelRange)(nil),                // 22: atframework.atapp.protocol.atapp_log_level_range
+	(*AtappLogSinkFileRotate)(nil),            // 23: atframework.atapp.protocol.atapp_log_sink_file_rotate
+	(*AtappLogSinkFile)(nil),                  // 24: atframework.atapp.protocol.atapp_log_sink_file
+	(*AtappLogSinkStd)(nil),                   // 25: atframework.atapp.protocol.atapp_log_sink_std
+	(*AtappLogSinkSyslog)(nil),                // 26: atframework.atapp.protocol.atapp_log_sink_syslog
+	(*AtappLogSink)(nil),                      // 27: atframework.atapp.protocol.atapp_log_sink
+	(*AtappLogCategory)(nil),                  // 28: atframework.atapp.protocol.atapp_log_category
+	(*AtappLog)(nil),                          // 29: atframework.atapp.protocol.atapp_log
+	(*AtappEtcdLogExtend)(nil),                // 30: atframework.atapp.protocol.atapp_etcd_log_extend
+	(*AtappEtcdHttp)(nil),                     // 31: atframework.atapp.protocol.atapp_etcd_http
+	(*AtappEtcdSsl)(nil),                      // 32: atframework.atapp.protocol.atapp_etcd_ssl
+	(*AtappEtcdCluster)(nil),                  // 33: atframework.atapp.protocol.atapp_etcd_cluster
+	(*AtappEtcdKeepalive)(nil),                // 34: atframework.atapp.protocol.atapp_etcd_keepalive
+	(*AtappEtcdRequest)(nil),                  // 35: atframework.atapp.protocol.atapp_etcd_request
+	(*AtappEtcdInit)(nil),                     // 36: atframework.atapp.protocol.atapp_etcd_init
+	(*AtappEtcdWatcher)(nil),                  // 37: atframework.atapp.protocol.atapp_etcd_watcher
+	(*AtappEtcd)(nil),                         // 38: atframework.atapp.protocol.atapp_etcd
+	(*AtappWorkerScaling)(nil),                // 39: atframework.atapp.protocol.atapp_worker_scaling
+	(*AtappWorkerPool)(nil),                   // 40: atframework.atapp.protocol.atapp_worker_pool
+	(*AtappGrpcStubOptions)(nil),              // 41: atframework.atapp.protocol.atapp_grpc_stub_options
+	(*AtappGrpcCredentialsOptions)(nil),       // 42: atframework.atapp.protocol.atapp_grpc_credentials_options
+	(*AtappGrpc)(nil),                         // 43: atframework.atapp.protocol.atapp_grpc
+	(*AtappMetadata)(nil),                     // 44: atframework.atapp.protocol.atapp_metadata
+	(*AtappRuntimeSpec)(nil),                  // 45: atframework.atapp.protocol.atapp_runtime_spec
+	(*AtappRuntimeStatus)(nil),                // 46: atframework.atapp.protocol.atapp_runtime_status
+	(*AtappRuntime)(nil),                      // 47: atframework.atapp.protocol.atapp_runtime
+	(*AtappResourceGroup)(nil),                // 48: atframework.atapp.protocol.atapp_resource_group
+	(*AtappResource)(nil),                     // 49: atframework.atapp.protocol.atapp_resource
+	(*AtappDebug)(nil),                        // 50: atframework.atapp.protocol.atapp_debug
+	(*AtappConfigure)(nil),                    // 51: atframework.atapp.protocol.atapp_configure
+	(*AtappDiscoveryRuntime)(nil),             // 52: atframework.atapp.protocol.atapp_discovery_runtime
+	(*AtappDiscovery)(nil),                    // 53: atframework.atapp.protocol.atapp_discovery
+	(*AtappTopologyInfo)(nil),                 // 54: atframework.atapp.protocol.atapp_topology_info
+	nil,                                       // 55: atframework.atapp.protocol.atapp_gateway.MatchLabelsEntry
+	nil,                                       // 56: atframework.atapp.protocol.atbus_topology_rule.MatchLabelEntry
+	nil,                                       // 57: atframework.atapp.protocol.atbus_topology_data.LabelEntry
+	nil,                                       // 58: atframework.atapp.protocol.atapp_log_sink.UnresolvedKeyValuesEntry
+	nil,                                       // 59: atframework.atapp.protocol.atapp_metadata.LabelsEntry
+	(*durationpb.Duration)(nil),               // 60: google.protobuf.Duration
+	(*descriptorpb.FieldOptions)(nil),         // 61: google.protobuf.FieldOptions
+	(*descriptorpb.EnumValueOptions)(nil),     // 62: google.protobuf.EnumValueOptions
 }
 var file_atframe_atapp_conf_proto_depIdxs = []int32{
-	7,  // 0: atframework.atapp.protocol.atapp_configure_meta.field_match:type_name -> atframework.atapp.protocol.atapp_configure_meta_oneof_field_match
-	53, // 1: atframework.atapp.protocol.atapp_gateway.match_labels:type_name -> atframework.atapp.protocol.atapp_gateway.MatchLabelsEntry
-	3,  // 2: atframework.atapp.protocol.atbus_crypto.key_exchange_type:type_name -> atframework.atapp.protocol.ATAPP_CRYPTO_KEY_EXCHANGE_TYPE
-	58, // 3: atframework.atapp.protocol.atbus_crypto.key_refresh_interval:type_name -> google.protobuf.Duration
-	2,  // 4: atframework.atapp.protocol.atbus_crypto.algorithm:type_name -> atframework.atapp.protocol.ATAPP_CRYPTO_ALGORITHM_TYPE
-	4,  // 5: atframework.atapp.protocol.atbus_compression.algorithm:type_name -> atframework.atapp.protocol.ATAPP_COMPRESSION_ALGORITHM_TYPE
-	5,  // 6: atframework.atapp.protocol.atbus_compression.level:type_name -> atframework.atapp.protocol.ATAPP_COMPRESSION_LEVEL
-	54, // 7: atframework.atapp.protocol.atbus_topology_rule.match_label:type_name -> atframework.atapp.protocol.atbus_topology_rule.MatchLabelEntry
-	55, // 8: atframework.atapp.protocol.atbus_topology_data.label:type_name -> atframework.atapp.protocol.atbus_topology_data.LabelEntry
-	15, // 9: atframework.atapp.protocol.atbus_topology.rule:type_name -> atframework.atapp.protocol.atbus_topology_rule
-	16, // 10: atframework.atapp.protocol.atbus_topology.data:type_name -> atframework.atapp.protocol.atbus_topology_data
-	11, // 11: atframework.atapp.protocol.atbus_configure.gateways:type_name -> atframework.atapp.protocol.atapp_gateway
-	17, // 12: atframework.atapp.protocol.atbus_configure.topology:type_name -> atframework.atapp.protocol.atbus_topology
-	58, // 13: atframework.atapp.protocol.atbus_configure.first_idle_timeout:type_name -> google.protobuf.Duration
-	58, // 14: atframework.atapp.protocol.atbus_configure.ping_interval:type_name -> google.protobuf.Duration
-	58, // 15: atframework.atapp.protocol.atbus_configure.retry_interval:type_name -> google.protobuf.Duration
-	58, // 16: atframework.atapp.protocol.atbus_configure.reconnect_start_interval:type_name -> google.protobuf.Duration
-	58, // 17: atframework.atapp.protocol.atbus_configure.reconnect_max_interval:type_name -> google.protobuf.Duration
-	58, // 18: atframework.atapp.protocol.atbus_configure.lost_topology_timeout:type_name -> google.protobuf.Duration
-	12, // 19: atframework.atapp.protocol.atbus_configure.crypto:type_name -> atframework.atapp.protocol.atbus_crypto
-	13, // 20: atframework.atapp.protocol.atbus_configure.compression:type_name -> atframework.atapp.protocol.atbus_compression
-	58, // 21: atframework.atapp.protocol.atapp_timer.stop_timeout:type_name -> google.protobuf.Duration
-	58, // 22: atframework.atapp.protocol.atapp_timer.stop_interval:type_name -> google.protobuf.Duration
-	58, // 23: atframework.atapp.protocol.atapp_timer.tick_interval:type_name -> google.protobuf.Duration
-	58, // 24: atframework.atapp.protocol.atapp_timer.tick_round_timeout:type_name -> google.protobuf.Duration
-	58, // 25: atframework.atapp.protocol.atapp_timer.message_timeout:type_name -> google.protobuf.Duration
-	58, // 26: atframework.atapp.protocol.atapp_timer.initialize_timeout:type_name -> google.protobuf.Duration
-	58, // 27: atframework.atapp.protocol.atapp_timer.reserve_interval_min:type_name -> google.protobuf.Duration
-	58, // 28: atframework.atapp.protocol.atapp_timer.reserve_interval_max:type_name -> google.protobuf.Duration
-	58, // 29: atframework.atapp.protocol.atapp_timer.endpoint_gc_timeout:type_name -> google.protobuf.Duration
-	21, // 30: atframework.atapp.protocol.atapp_log_sink_file.rotate:type_name -> atframework.atapp.protocol.atapp_log_sink_file_rotate
-	58, // 31: atframework.atapp.protocol.atapp_log_sink_file.flush_interval:type_name -> google.protobuf.Duration
-	20, // 32: atframework.atapp.protocol.atapp_log_sink.level:type_name -> atframework.atapp.protocol.atapp_log_level_range
-	22, // 33: atframework.atapp.protocol.atapp_log_sink.log_backend_file:type_name -> atframework.atapp.protocol.atapp_log_sink_file
-	23, // 34: atframework.atapp.protocol.atapp_log_sink.log_backend_stdout:type_name -> atframework.atapp.protocol.atapp_log_sink_std
-	23, // 35: atframework.atapp.protocol.atapp_log_sink.log_backend_stderr:type_name -> atframework.atapp.protocol.atapp_log_sink_std
-	24, // 36: atframework.atapp.protocol.atapp_log_sink.log_backend_syslog:type_name -> atframework.atapp.protocol.atapp_log_sink_syslog
-	56, // 37: atframework.atapp.protocol.atapp_log_sink.unresolved_key_values:type_name -> atframework.atapp.protocol.atapp_log_sink.UnresolvedKeyValuesEntry
-	20, // 38: atframework.atapp.protocol.atapp_log_category.stacktrace:type_name -> atframework.atapp.protocol.atapp_log_level_range
-	25, // 39: atframework.atapp.protocol.atapp_log_category.sink:type_name -> atframework.atapp.protocol.atapp_log_sink
-	26, // 40: atframework.atapp.protocol.atapp_log.category:type_name -> atframework.atapp.protocol.atapp_log_category
-	58, // 41: atframework.atapp.protocol.atapp_etcd_cluster.update_interval:type_name -> google.protobuf.Duration
-	58, // 42: atframework.atapp.protocol.atapp_etcd_cluster.retry_interval:type_name -> google.protobuf.Duration
-	58, // 43: atframework.atapp.protocol.atapp_etcd_keepalive.timeout:type_name -> google.protobuf.Duration
-	58, // 44: atframework.atapp.protocol.atapp_etcd_keepalive.ttl:type_name -> google.protobuf.Duration
-	58, // 45: atframework.atapp.protocol.atapp_etcd_keepalive.retry_interval:type_name -> google.protobuf.Duration
-	58, // 46: atframework.atapp.protocol.atapp_etcd_request.timeout:type_name -> google.protobuf.Duration
-	58, // 47: atframework.atapp.protocol.atapp_etcd_request.initialization_timeout:type_name -> google.protobuf.Duration
-	58, // 48: atframework.atapp.protocol.atapp_etcd_request.connect_timeout:type_name -> google.protobuf.Duration
-	58, // 49: atframework.atapp.protocol.atapp_etcd_request.dns_cache_timeout:type_name -> google.protobuf.Duration
-	58, // 50: atframework.atapp.protocol.atapp_etcd_init.timeout:type_name -> google.protobuf.Duration
-	58, // 51: atframework.atapp.protocol.atapp_etcd_init.tick_interval:type_name -> google.protobuf.Duration
-	58, // 52: atframework.atapp.protocol.atapp_etcd_watcher.retry_interval:type_name -> google.protobuf.Duration
-	58, // 53: atframework.atapp.protocol.atapp_etcd_watcher.request_timeout:type_name -> google.protobuf.Duration
-	58, // 54: atframework.atapp.protocol.atapp_etcd_watcher.get_request_timeout:type_name -> google.protobuf.Duration
-	58, // 55: atframework.atapp.protocol.atapp_etcd_watcher.startup_random_delay_min:type_name -> google.protobuf.Duration
-	58, // 56: atframework.atapp.protocol.atapp_etcd_watcher.startup_random_delay_max:type_name -> google.protobuf.Duration
-	29, // 57: atframework.atapp.protocol.atapp_etcd.http:type_name -> atframework.atapp.protocol.atapp_etcd_http
-	30, // 58: atframework.atapp.protocol.atapp_etcd.ssl:type_name -> atframework.atapp.protocol.atapp_etcd_ssl
-	31, // 59: atframework.atapp.protocol.atapp_etcd.cluster:type_name -> atframework.atapp.protocol.atapp_etcd_cluster
-	32, // 60: atframework.atapp.protocol.atapp_etcd.keepalive:type_name -> atframework.atapp.protocol.atapp_etcd_keepalive
-	33, // 61: atframework.atapp.protocol.atapp_etcd.request:type_name -> atframework.atapp.protocol.atapp_etcd_request
-	34, // 62: atframework.atapp.protocol.atapp_etcd.init:type_name -> atframework.atapp.protocol.atapp_etcd_init
-	35, // 63: atframework.atapp.protocol.atapp_etcd.watcher:type_name -> atframework.atapp.protocol.atapp_etcd_watcher
-	28, // 64: atframework.atapp.protocol.atapp_etcd.log:type_name -> atframework.atapp.protocol.atapp_etcd_log_extend
-	58, // 65: atframework.atapp.protocol.atapp_worker_scaling.scaling_up_stabilization_window:type_name -> google.protobuf.Duration
-	58, // 66: atframework.atapp.protocol.atapp_worker_scaling.scaling_down_stabilization_window:type_name -> google.protobuf.Duration
-	58, // 67: atframework.atapp.protocol.atapp_worker_scaling.leak_scan_interval:type_name -> google.protobuf.Duration
-	58, // 68: atframework.atapp.protocol.atapp_worker_pool.tick_min_interval:type_name -> google.protobuf.Duration
-	58, // 69: atframework.atapp.protocol.atapp_worker_pool.tick_max_interval:type_name -> google.protobuf.Duration
-	58, // 70: atframework.atapp.protocol.atapp_worker_pool.tick_preserve_interval:type_name -> google.protobuf.Duration
-	37, // 71: atframework.atapp.protocol.atapp_worker_pool.scaling_rules:type_name -> atframework.atapp.protocol.atapp_worker_scaling
-	40, // 72: atframework.atapp.protocol.atapp_grpc.ssl:type_name -> atframework.atapp.protocol.atapp_grpc_credentials_options
-	39, // 73: atframework.atapp.protocol.atapp_grpc.stub:type_name -> atframework.atapp.protocol.atapp_grpc_stub_options
-	57, // 74: atframework.atapp.protocol.atapp_metadata.labels:type_name -> atframework.atapp.protocol.atapp_metadata.LabelsEntry
-	43, // 75: atframework.atapp.protocol.atapp_runtime.spec:type_name -> atframework.atapp.protocol.atapp_runtime_spec
-	44, // 76: atframework.atapp.protocol.atapp_runtime.status:type_name -> atframework.atapp.protocol.atapp_runtime_status
-	46, // 77: atframework.atapp.protocol.atapp_resource.limits:type_name -> atframework.atapp.protocol.atapp_resource_group
-	46, // 78: atframework.atapp.protocol.atapp_resource.requests:type_name -> atframework.atapp.protocol.atapp_resource_group
-	6,  // 79: atframework.atapp.protocol.atapp_debug.windows_minidump_mode:type_name -> atframework.atapp.protocol.atapp_debug_windows_minidump_mode
-	10, // 80: atframework.atapp.protocol.atapp_configure.area:type_name -> atframework.atapp.protocol.atapp_area
-	42, // 81: atframework.atapp.protocol.atapp_configure.metadata:type_name -> atframework.atapp.protocol.atapp_metadata
-	45, // 82: atframework.atapp.protocol.atapp_configure.runtime:type_name -> atframework.atapp.protocol.atapp_runtime
-	48, // 83: atframework.atapp.protocol.atapp_configure.debug:type_name -> atframework.atapp.protocol.atapp_debug
-	19, // 84: atframework.atapp.protocol.atapp_configure.timer:type_name -> atframework.atapp.protocol.atapp_timer
-	18, // 85: atframework.atapp.protocol.atapp_configure.bus:type_name -> atframework.atapp.protocol.atbus_configure
-	36, // 86: atframework.atapp.protocol.atapp_configure.etcd:type_name -> atframework.atapp.protocol.atapp_etcd
-	36, // 87: atframework.atapp.protocol.atapp_configure.external_discovery:type_name -> atframework.atapp.protocol.atapp_etcd
-	38, // 88: atframework.atapp.protocol.atapp_configure.worker_pool:type_name -> atframework.atapp.protocol.atapp_worker_pool
-	10, // 89: atframework.atapp.protocol.atapp_discovery.area:type_name -> atframework.atapp.protocol.atapp_area
-	11, // 90: atframework.atapp.protocol.atapp_discovery.gateways:type_name -> atframework.atapp.protocol.atapp_gateway
-	50, // 91: atframework.atapp.protocol.atapp_discovery.runtime:type_name -> atframework.atapp.protocol.atapp_discovery_runtime
-	42, // 92: atframework.atapp.protocol.atapp_discovery.metadata:type_name -> atframework.atapp.protocol.atapp_metadata
-	16, // 93: atframework.atapp.protocol.atapp_topology_info.data:type_name -> atframework.atapp.protocol.atbus_topology_data
-	14, // 94: atframework.atapp.protocol.atbus_topology_rule.MatchLabelEntry.value:type_name -> atframework.atapp.protocol.atbus_topology_label_data
-	59, // 95: atframework.atapp.protocol.CONFIGURE:extendee -> google.protobuf.FieldOptions
-	60, // 96: atframework.atapp.protocol.ENUMVALUE:extendee -> google.protobuf.EnumValueOptions
-	8,  // 97: atframework.atapp.protocol.CONFIGURE:type_name -> atframework.atapp.protocol.atapp_configure_meta
-	9,  // 98: atframework.atapp.protocol.ENUMVALUE:type_name -> atframework.atapp.protocol.atapp_configure_enumvalue_options
-	99, // [99:99] is the sub-list for method output_type
-	99, // [99:99] is the sub-list for method input_type
-	97, // [97:99] is the sub-list for extension type_name
-	95, // [95:97] is the sub-list for extension extendee
-	0,  // [0:95] is the sub-list for field type_name
+	7,   // 0: atframework.atapp.protocol.atapp_configure_meta.field_match:type_name -> atframework.atapp.protocol.atapp_configure_meta_oneof_field_match
+	55,  // 1: atframework.atapp.protocol.atapp_gateway.match_labels:type_name -> atframework.atapp.protocol.atapp_gateway.MatchLabelsEntry
+	3,   // 2: atframework.atapp.protocol.atbus_crypto.key_exchange_type:type_name -> atframework.atapp.protocol.ATAPP_CRYPTO_KEY_EXCHANGE_TYPE
+	60,  // 3: atframework.atapp.protocol.atbus_crypto.key_refresh_interval:type_name -> google.protobuf.Duration
+	2,   // 4: atframework.atapp.protocol.atbus_crypto.algorithm:type_name -> atframework.atapp.protocol.ATAPP_CRYPTO_ALGORITHM_TYPE
+	4,   // 5: atframework.atapp.protocol.atbus_compression.algorithm:type_name -> atframework.atapp.protocol.ATAPP_COMPRESSION_ALGORITHM_TYPE
+	5,   // 6: atframework.atapp.protocol.atbus_compression.level:type_name -> atframework.atapp.protocol.ATAPP_COMPRESSION_LEVEL
+	56,  // 7: atframework.atapp.protocol.atbus_topology_rule.match_label:type_name -> atframework.atapp.protocol.atbus_topology_rule.MatchLabelEntry
+	57,  // 8: atframework.atapp.protocol.atbus_topology_data.label:type_name -> atframework.atapp.protocol.atbus_topology_data.LabelEntry
+	15,  // 9: atframework.atapp.protocol.atbus_topology.rule:type_name -> atframework.atapp.protocol.atbus_topology_rule
+	16,  // 10: atframework.atapp.protocol.atbus_topology.data:type_name -> atframework.atapp.protocol.atbus_topology_data
+	18,  // 11: atframework.atapp.protocol.atbus_audp.permissions:type_name -> atframework.atapp.protocol.atbus_audp_permission
+	11,  // 12: atframework.atapp.protocol.atbus_configure.gateways:type_name -> atframework.atapp.protocol.atapp_gateway
+	17,  // 13: atframework.atapp.protocol.atbus_configure.topology:type_name -> atframework.atapp.protocol.atbus_topology
+	60,  // 14: atframework.atapp.protocol.atbus_configure.first_idle_timeout:type_name -> google.protobuf.Duration
+	60,  // 15: atframework.atapp.protocol.atbus_configure.ping_interval:type_name -> google.protobuf.Duration
+	60,  // 16: atframework.atapp.protocol.atbus_configure.retry_interval:type_name -> google.protobuf.Duration
+	60,  // 17: atframework.atapp.protocol.atbus_configure.reconnect_start_interval:type_name -> google.protobuf.Duration
+	60,  // 18: atframework.atapp.protocol.atbus_configure.reconnect_max_interval:type_name -> google.protobuf.Duration
+	60,  // 19: atframework.atapp.protocol.atbus_configure.lost_topology_timeout:type_name -> google.protobuf.Duration
+	12,  // 20: atframework.atapp.protocol.atbus_configure.crypto:type_name -> atframework.atapp.protocol.atbus_crypto
+	13,  // 21: atframework.atapp.protocol.atbus_configure.compression:type_name -> atframework.atapp.protocol.atbus_compression
+	19,  // 22: atframework.atapp.protocol.atbus_configure.audp:type_name -> atframework.atapp.protocol.atbus_audp
+	60,  // 23: atframework.atapp.protocol.atapp_timer.stop_timeout:type_name -> google.protobuf.Duration
+	60,  // 24: atframework.atapp.protocol.atapp_timer.stop_interval:type_name -> google.protobuf.Duration
+	60,  // 25: atframework.atapp.protocol.atapp_timer.tick_interval:type_name -> google.protobuf.Duration
+	60,  // 26: atframework.atapp.protocol.atapp_timer.tick_round_timeout:type_name -> google.protobuf.Duration
+	60,  // 27: atframework.atapp.protocol.atapp_timer.message_timeout:type_name -> google.protobuf.Duration
+	60,  // 28: atframework.atapp.protocol.atapp_timer.initialize_timeout:type_name -> google.protobuf.Duration
+	60,  // 29: atframework.atapp.protocol.atapp_timer.reserve_interval_min:type_name -> google.protobuf.Duration
+	60,  // 30: atframework.atapp.protocol.atapp_timer.reserve_interval_max:type_name -> google.protobuf.Duration
+	60,  // 31: atframework.atapp.protocol.atapp_timer.endpoint_gc_timeout:type_name -> google.protobuf.Duration
+	23,  // 32: atframework.atapp.protocol.atapp_log_sink_file.rotate:type_name -> atframework.atapp.protocol.atapp_log_sink_file_rotate
+	60,  // 33: atframework.atapp.protocol.atapp_log_sink_file.flush_interval:type_name -> google.protobuf.Duration
+	22,  // 34: atframework.atapp.protocol.atapp_log_sink.level:type_name -> atframework.atapp.protocol.atapp_log_level_range
+	24,  // 35: atframework.atapp.protocol.atapp_log_sink.log_backend_file:type_name -> atframework.atapp.protocol.atapp_log_sink_file
+	25,  // 36: atframework.atapp.protocol.atapp_log_sink.log_backend_stdout:type_name -> atframework.atapp.protocol.atapp_log_sink_std
+	25,  // 37: atframework.atapp.protocol.atapp_log_sink.log_backend_stderr:type_name -> atframework.atapp.protocol.atapp_log_sink_std
+	26,  // 38: atframework.atapp.protocol.atapp_log_sink.log_backend_syslog:type_name -> atframework.atapp.protocol.atapp_log_sink_syslog
+	58,  // 39: atframework.atapp.protocol.atapp_log_sink.unresolved_key_values:type_name -> atframework.atapp.protocol.atapp_log_sink.UnresolvedKeyValuesEntry
+	22,  // 40: atframework.atapp.protocol.atapp_log_category.stacktrace:type_name -> atframework.atapp.protocol.atapp_log_level_range
+	27,  // 41: atframework.atapp.protocol.atapp_log_category.sink:type_name -> atframework.atapp.protocol.atapp_log_sink
+	28,  // 42: atframework.atapp.protocol.atapp_log.category:type_name -> atframework.atapp.protocol.atapp_log_category
+	60,  // 43: atframework.atapp.protocol.atapp_etcd_cluster.update_interval:type_name -> google.protobuf.Duration
+	60,  // 44: atframework.atapp.protocol.atapp_etcd_cluster.retry_interval:type_name -> google.protobuf.Duration
+	60,  // 45: atframework.atapp.protocol.atapp_etcd_keepalive.timeout:type_name -> google.protobuf.Duration
+	60,  // 46: atframework.atapp.protocol.atapp_etcd_keepalive.ttl:type_name -> google.protobuf.Duration
+	60,  // 47: atframework.atapp.protocol.atapp_etcd_keepalive.retry_interval:type_name -> google.protobuf.Duration
+	60,  // 48: atframework.atapp.protocol.atapp_etcd_request.timeout:type_name -> google.protobuf.Duration
+	60,  // 49: atframework.atapp.protocol.atapp_etcd_request.initialization_timeout:type_name -> google.protobuf.Duration
+	60,  // 50: atframework.atapp.protocol.atapp_etcd_request.connect_timeout:type_name -> google.protobuf.Duration
+	60,  // 51: atframework.atapp.protocol.atapp_etcd_request.dns_cache_timeout:type_name -> google.protobuf.Duration
+	60,  // 52: atframework.atapp.protocol.atapp_etcd_init.timeout:type_name -> google.protobuf.Duration
+	60,  // 53: atframework.atapp.protocol.atapp_etcd_init.tick_interval:type_name -> google.protobuf.Duration
+	60,  // 54: atframework.atapp.protocol.atapp_etcd_watcher.retry_interval:type_name -> google.protobuf.Duration
+	60,  // 55: atframework.atapp.protocol.atapp_etcd_watcher.request_timeout:type_name -> google.protobuf.Duration
+	60,  // 56: atframework.atapp.protocol.atapp_etcd_watcher.get_request_timeout:type_name -> google.protobuf.Duration
+	60,  // 57: atframework.atapp.protocol.atapp_etcd_watcher.startup_random_delay_min:type_name -> google.protobuf.Duration
+	60,  // 58: atframework.atapp.protocol.atapp_etcd_watcher.startup_random_delay_max:type_name -> google.protobuf.Duration
+	31,  // 59: atframework.atapp.protocol.atapp_etcd.http:type_name -> atframework.atapp.protocol.atapp_etcd_http
+	32,  // 60: atframework.atapp.protocol.atapp_etcd.ssl:type_name -> atframework.atapp.protocol.atapp_etcd_ssl
+	33,  // 61: atframework.atapp.protocol.atapp_etcd.cluster:type_name -> atframework.atapp.protocol.atapp_etcd_cluster
+	34,  // 62: atframework.atapp.protocol.atapp_etcd.keepalive:type_name -> atframework.atapp.protocol.atapp_etcd_keepalive
+	35,  // 63: atframework.atapp.protocol.atapp_etcd.request:type_name -> atframework.atapp.protocol.atapp_etcd_request
+	36,  // 64: atframework.atapp.protocol.atapp_etcd.init:type_name -> atframework.atapp.protocol.atapp_etcd_init
+	37,  // 65: atframework.atapp.protocol.atapp_etcd.watcher:type_name -> atframework.atapp.protocol.atapp_etcd_watcher
+	30,  // 66: atframework.atapp.protocol.atapp_etcd.log:type_name -> atframework.atapp.protocol.atapp_etcd_log_extend
+	60,  // 67: atframework.atapp.protocol.atapp_worker_scaling.scaling_up_stabilization_window:type_name -> google.protobuf.Duration
+	60,  // 68: atframework.atapp.protocol.atapp_worker_scaling.scaling_down_stabilization_window:type_name -> google.protobuf.Duration
+	60,  // 69: atframework.atapp.protocol.atapp_worker_scaling.leak_scan_interval:type_name -> google.protobuf.Duration
+	60,  // 70: atframework.atapp.protocol.atapp_worker_pool.tick_min_interval:type_name -> google.protobuf.Duration
+	60,  // 71: atframework.atapp.protocol.atapp_worker_pool.tick_max_interval:type_name -> google.protobuf.Duration
+	60,  // 72: atframework.atapp.protocol.atapp_worker_pool.tick_preserve_interval:type_name -> google.protobuf.Duration
+	39,  // 73: atframework.atapp.protocol.atapp_worker_pool.scaling_rules:type_name -> atframework.atapp.protocol.atapp_worker_scaling
+	42,  // 74: atframework.atapp.protocol.atapp_grpc.ssl:type_name -> atframework.atapp.protocol.atapp_grpc_credentials_options
+	41,  // 75: atframework.atapp.protocol.atapp_grpc.stub:type_name -> atframework.atapp.protocol.atapp_grpc_stub_options
+	59,  // 76: atframework.atapp.protocol.atapp_metadata.labels:type_name -> atframework.atapp.protocol.atapp_metadata.LabelsEntry
+	45,  // 77: atframework.atapp.protocol.atapp_runtime.spec:type_name -> atframework.atapp.protocol.atapp_runtime_spec
+	46,  // 78: atframework.atapp.protocol.atapp_runtime.status:type_name -> atframework.atapp.protocol.atapp_runtime_status
+	48,  // 79: atframework.atapp.protocol.atapp_resource.limits:type_name -> atframework.atapp.protocol.atapp_resource_group
+	48,  // 80: atframework.atapp.protocol.atapp_resource.requests:type_name -> atframework.atapp.protocol.atapp_resource_group
+	6,   // 81: atframework.atapp.protocol.atapp_debug.windows_minidump_mode:type_name -> atframework.atapp.protocol.atapp_debug_windows_minidump_mode
+	10,  // 82: atframework.atapp.protocol.atapp_configure.area:type_name -> atframework.atapp.protocol.atapp_area
+	44,  // 83: atframework.atapp.protocol.atapp_configure.metadata:type_name -> atframework.atapp.protocol.atapp_metadata
+	47,  // 84: atframework.atapp.protocol.atapp_configure.runtime:type_name -> atframework.atapp.protocol.atapp_runtime
+	50,  // 85: atframework.atapp.protocol.atapp_configure.debug:type_name -> atframework.atapp.protocol.atapp_debug
+	21,  // 86: atframework.atapp.protocol.atapp_configure.timer:type_name -> atframework.atapp.protocol.atapp_timer
+	20,  // 87: atframework.atapp.protocol.atapp_configure.bus:type_name -> atframework.atapp.protocol.atbus_configure
+	38,  // 88: atframework.atapp.protocol.atapp_configure.etcd:type_name -> atframework.atapp.protocol.atapp_etcd
+	38,  // 89: atframework.atapp.protocol.atapp_configure.external_discovery:type_name -> atframework.atapp.protocol.atapp_etcd
+	40,  // 90: atframework.atapp.protocol.atapp_configure.worker_pool:type_name -> atframework.atapp.protocol.atapp_worker_pool
+	10,  // 91: atframework.atapp.protocol.atapp_discovery.area:type_name -> atframework.atapp.protocol.atapp_area
+	11,  // 92: atframework.atapp.protocol.atapp_discovery.gateways:type_name -> atframework.atapp.protocol.atapp_gateway
+	52,  // 93: atframework.atapp.protocol.atapp_discovery.runtime:type_name -> atframework.atapp.protocol.atapp_discovery_runtime
+	44,  // 94: atframework.atapp.protocol.atapp_discovery.metadata:type_name -> atframework.atapp.protocol.atapp_metadata
+	16,  // 95: atframework.atapp.protocol.atapp_topology_info.data:type_name -> atframework.atapp.protocol.atbus_topology_data
+	14,  // 96: atframework.atapp.protocol.atbus_topology_rule.MatchLabelEntry.value:type_name -> atframework.atapp.protocol.atbus_topology_label_data
+	61,  // 97: atframework.atapp.protocol.CONFIGURE:extendee -> google.protobuf.FieldOptions
+	62,  // 98: atframework.atapp.protocol.ENUMVALUE:extendee -> google.protobuf.EnumValueOptions
+	8,   // 99: atframework.atapp.protocol.CONFIGURE:type_name -> atframework.atapp.protocol.atapp_configure_meta
+	9,   // 100: atframework.atapp.protocol.ENUMVALUE:type_name -> atframework.atapp.protocol.atapp_configure_enumvalue_options
+	101, // [101:101] is the sub-list for method output_type
+	101, // [101:101] is the sub-list for method input_type
+	99,  // [99:101] is the sub-list for extension type_name
+	97,  // [97:99] is the sub-list for extension extendee
+	0,   // [0:97] is the sub-list for field type_name
 }
 
 func init() { file_atframe_atapp_conf_proto_init() }
@@ -4781,7 +5018,7 @@ func file_atframe_atapp_conf_proto_init() {
 	if File_atframe_atapp_conf_proto != nil {
 		return
 	}
-	file_atframe_atapp_conf_proto_msgTypes[18].OneofWrappers = []any{
+	file_atframe_atapp_conf_proto_msgTypes[20].OneofWrappers = []any{
 		(*AtappLogSink_LogBackendFile)(nil),
 		(*AtappLogSink_LogBackendStdout)(nil),
 		(*AtappLogSink_LogBackendStderr)(nil),
@@ -4793,7 +5030,7 @@ func file_atframe_atapp_conf_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_atframe_atapp_conf_proto_rawDesc), len(file_atframe_atapp_conf_proto_rawDesc)),
 			NumEnums:      7,
-			NumMessages:   51,
+			NumMessages:   53,
 			NumExtensions: 2,
 			NumServices:   0,
 		},

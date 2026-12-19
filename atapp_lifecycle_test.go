@@ -182,6 +182,36 @@ func TestRepeatedAppLifecycleReleasesResources(t *testing.T) {
 	}
 }
 
+func TestInitRollbackDrainsWorkerJobs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "worker.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("atapp:\n  id: '77'\n  timer: {stop_interval: 2ms, stop_timeout: 1s}\n"), 0600))
+	app := NewAppInstance()
+	pool := app.GetWorkerPoolModule()
+	injected := errors.New("initialization failed")
+	done := make(chan WorkerContext, 1)
+	// Hold the worker before its first job until rollback sets the target count to zero.
+	pool.AddEventCallbackOnWorkerStarted(func(WorkerContext) {
+		deadline := time.Now().Add(2 * time.Second)
+		for pool.GetConfigureWorkerExceptCount() != 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	})
+	probe := &lifecycleProbe{AppModuleBase: CreateAppModuleBase(app), init: func(context.Context) error {
+		require.Equal(t, connectors.OK, pool.Spawn(func(ctx WorkerContext) { done <- ctx }))
+		return injected
+	}}
+	require.NoError(t, AtappAddModule(app, probe))
+	require.ErrorIs(t, app.Init([]string{"--config", path, "--pid", filepath.Join(dir, "app.pid"), "start"}), injected)
+	require.Zero(t, pool.GetCurrentWorkerCount())
+	select {
+	case ctx := <-done:
+		require.Equal(t, uint32(WorkerTypeMain), ctx.WorkerID)
+	default:
+		t.Fatal("rollback dropped the worker's pending job")
+	}
+}
+
 func TestInitRollbackHonorsStopDeadline(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "deadline.yaml")

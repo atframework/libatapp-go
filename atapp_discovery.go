@@ -36,9 +36,11 @@ type endpointKey struct {
 }
 
 func NewAppInstance() *AppInstance { return CreateAppInstance() }
+
 func (app *AppInstance) GetServiceDiscoveryModule() *modules.ServiceDiscoveryModule {
 	return app.discovery
 }
+
 func (app *AppInstance) AddConnector(c connectors.Connector) {
 	if c == nil {
 		return
@@ -54,6 +56,7 @@ func (app *AppInstance) AddConnector(c connectors.Connector) {
 		app.transport.protocols[strings.ToLower(s)] = c
 	}
 }
+
 func (app *AppInstance) listen(addr string) connectors.Code {
 	scheme, _, _ := strings.Cut(addr, ":")
 	t := &app.transport
@@ -81,6 +84,7 @@ func (app *AppInstance) PackDiscovery() *pb.AtappDiscovery {
 	}
 	return out.Clone()
 }
+
 func (app *AppInstance) PackTopology() *pb.AtappTopologyInfo {
 	state := app.runtimeConfig()
 	cfg := state.pb
@@ -88,6 +92,7 @@ func (app *AppInstance) PackTopology() *pb.AtappTopologyInfo {
 	out := &pb.AtappTopologyInfo{Id: state.id, Name: state.name, Pid: int32(os.Getpid()), Hostname: state.host, Identity: cfg.GetIdentity(), Version: app.GetAppVersion(), UpstreamId: up, Data: cfg.GetBus().GetTopology().GetData()}
 	return out.Clone()
 }
+
 func (app *AppInstance) setupTransport() {
 	t := &app.transport
 	t.waker = connectors.NewEndpointWaker(app)
@@ -112,22 +117,15 @@ func (app *AppInstance) handleDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *et
 	if n == nil {
 		return
 	}
-	var info pb.AtappDiscovery
-	n.CopyKeyTo(&info)
 	t := &app.transport
 	t.mu.Lock()
 	registered := slices.Clone(t.registered)
 	var ep, stale *connectors.Endpoint
 	if event == etcdcli.WatchPut {
-		if info.Id == 0 {
-			// A name-only notification does not change the connected bus ID.
-			ep = t.names[info.Name]
-			if ep != nil {
-				ep.StageDiscovery(n)
-			}
-		} else if t.ids[info.Id] != nil || (t.names[info.Name] != nil && app.GetDiscoveryNodeByName(info.Name) == n) {
-			// Only an authoritative replacement can evict a peer by name alone.
-			ep, stale = t.stageCachedEndpoint(info.Id, info.Name, n)
+		id, name, _, _ := n.GetRoutingKey()
+		// Only a published replacement can evict a connected peer by name alone.
+		if id == 0 || t.ids[id] != nil || (t.names[name] != nil && app.GetDiscoveryNodeByName(name) == n) {
+			ep, stale = t.stageCachedEndpoint(id, name, n)
 		}
 	}
 	t.mu.Unlock()
@@ -145,18 +143,21 @@ func (app *AppInstance) handleDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *et
 		}
 	}
 }
+
 func (app *AppInstance) GetEndpointByID(id uint64) *connectors.Endpoint {
 	t := &app.transport
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.ids[id]
 }
+
 func (app *AppInstance) GetEndpointByName(name string) *connectors.Endpoint {
 	t := &app.transport
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.names[name]
 }
+
 func (app *AppInstance) GetDiscoveryNodeByID(id uint64) *etcdcli.EtcdDiscoveryNode {
 	return app.discovery.GetGlobalDiscoverySet().GetNodeByID(id)
 }
@@ -174,15 +175,43 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 	if app.IsClosing() || n == nil {
 		return nil
 	}
-	var info pb.AtappDiscovery
-	n.CopyKeyTo(&info)
 	t := &app.transport
+	t.mu.RLock()
+	id, name, version, active := n.GetRoutingKey()
+	if !active {
+		t.mu.RUnlock()
+		return nil
+	}
+	var cached *connectors.Endpoint
+	if id != 0 {
+		cached = t.ids[id]
+	} else {
+		cached = t.names[name]
+	}
+	// A versioned hit only needs the primary lookup. The watch maintains both indexes.
+	if cached != nil && version != (etcdcli.EtcdDataVersion{}) &&
+		cached.HasAppliedDiscovery(n, name, version, app.GetBusInheritedLabelsHash()) {
+		t.mu.RUnlock()
+		return cached
+	}
+	if cached != nil && (id == 0 || t.keys[cached].name == name) {
+		// A local, unversioned node can change without a watch notification.
+		cached.StageDiscovery(n)
+		t.mu.RUnlock()
+		cached.FlushDiscovery()
+		return cached
+	}
+	t.mu.RUnlock()
+
+	// Re-read after acquiring the write lock. A watch can replace a worker's
+	// selection or update the same discovery object between the two locks.
 	t.mu.Lock()
-	if t.closed {
+	id, name, _, active = n.GetRoutingKey()
+	if t.closed || !active {
 		t.mu.Unlock()
 		return nil
 	}
-	cached, stale := t.stageCachedEndpoint(info.Id, info.Name, n)
+	cached, stale := t.stageCachedEndpoint(id, name, n)
 	if cached != nil {
 		t.mu.Unlock()
 		if stale != nil {
@@ -199,20 +228,18 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 		m.SourceName = e.GetName()
 		app.dispatchTransport(connectors.BusEvent{Message: m, Result: c, Response: true})
 	}, t.waker)
-	e.SetOnUpdateDiscovery(func(dn *etcdcli.EtcdDiscoveryNode) {
-		t.bus.ReloadEndpointDiscovery(dn)
-	})
+	e.SetOnUpdateDiscovery(t.bus.ReloadEndpointDiscovery)
 	e.StageDiscovery(n)
 	gc := e.ReloadLimits(cfg)
 	e.SetGCTimepoint(app.GetSysNow().Add(gc))
-	t.indexEndpoint(e, info.Id, info.Name)
+	t.indexEndpoint(e, id, name)
 	t.mu.Unlock()
 	if stale != nil {
 		stale.Reset()
 	}
 	e.FlushDiscovery()
-	if (info.Id == 0 || info.Id == app.GetId()) && (info.Name == "" || info.Name == app.GetAppName()) {
-		h := connectors.NewConnectionHandle(&t.loop, info.Id)
+	if (id == 0 || id == app.GetId()) && (name == "" || name == app.GetAppName()) {
+		h := connectors.NewConnectionHandle(&t.loop, id)
 		if code, accepted := t.loop.OnStartConnect(n, e, "loopback://"+app.GetAppName(), h); code == connectors.OK && accepted {
 			e.AddConnectionHandle(h)
 		}
@@ -231,13 +258,13 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 			continue
 		}
 		// Atbus evaluates all ingress addresses while resolving the topology.
-		if c == &t.bus && info.Id != 0 {
+		if c == &t.bus && id != 0 {
 			if triedAtbus {
 				continue
 			}
 			triedAtbus = true
 		}
-		h := connectors.NewConnectionHandle(c, info.Id)
+		h := connectors.NewConnectionHandle(c, id)
 		if code, accepted := c.OnStartConnect(n, e, g.Address, h); code == connectors.OK && accepted {
 			e.AddConnectionHandle(h)
 			break
@@ -245,6 +272,7 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 	}
 	return e
 }
+
 func (app *AppInstance) SendMessageToNode(n *etcdcli.EtcdDiscoveryNode, msg *Message) error {
 	if !app.IsInited() {
 		return connectors.NotInitialized
@@ -258,14 +286,17 @@ func (app *AppInstance) SendMessageToNode(n *etcdcli.EtcdDiscoveryNode, msg *Mes
 	}
 	return e.PushForwardMessage(msg, app.GetSysNow()).Err()
 }
+
 func (app *AppInstance) selfNode() *etcdcli.EtcdDiscoveryNode {
 	n := etcdcli.NewEtcdDiscoveryNode()
 	n.CopyFrom(app.PackDiscovery(), etcdcli.EtcdDataVersion{}, 0)
 	return n
 }
+
 func (app *AppInstance) SendMessage(id uint64, typ int32, data []byte) error {
 	return app.SendMessageByIDWithOptions(id, &Message{Type: typ, Data: data})
 }
+
 func (app *AppInstance) SendMessageByIDWithOptions(id uint64, msg *Message) error {
 	if !app.IsInited() {
 		return connectors.NotInitialized
@@ -287,9 +318,11 @@ func (app *AppInstance) SendMessageByIDWithOptions(id uint64, msg *Message) erro
 	}
 	return app.transport.bus.OnSendForwardRequest(&connectors.ConnectionHandle{TargetID: id}, msg).Err()
 }
+
 func (app *AppInstance) SendMessageByName(name string, typ int32, data []byte) error {
 	return app.SendMessageByNameWithOptions(name, &Message{Type: typ, Data: data})
 }
+
 func (app *AppInstance) SendMessageByNameWithOptions(name string, msg *Message) error {
 	if !app.IsInited() {
 		return connectors.NotInitialized
@@ -309,6 +342,7 @@ func (app *AppInstance) SendMessageByNameWithOptions(name string, msg *Message) 
 	}
 	return app.SendMessageToNode(n, msg)
 }
+
 func (app *AppInstance) dispatchTransport(e connectors.BusEvent) int32 {
 	if e.EndpointEvent != "" {
 		var ret int32
@@ -363,9 +397,11 @@ func (app *AppInstance) dispatchTransport(e connectors.BusEvent) int32 {
 	}
 	return ret
 }
+
 func (app *AppInstance) processTransport() {
 	app.processTransportCount()
 }
+
 func (app *AppInstance) processTransportCount() int {
 	t := &app.transport
 	if !t.processing.CompareAndSwap(false, true) {
@@ -433,9 +469,31 @@ func (app *AppInstance) closeTransport() {
 	}
 }
 
-func (app *AppInstance) RemoveEndpointByID(id uint64) { app.RemoveEndpoint(app.GetEndpointByID(id)) }
+func (app *AppInstance) RemoveEndpointByID(id uint64) { app.RemoveEndpoints(id, "") }
+
 func (app *AppInstance) RemoveEndpointByName(name string) {
-	app.RemoveEndpoint(app.GetEndpointByName(name))
+	app.RemoveEndpoints(0, name)
+}
+
+// RemoveEndpoints detaches both matches before cancellation callbacks can reenter the app.
+func (app *AppInstance) RemoveEndpoints(id uint64, name string) {
+	t := &app.transport
+	t.mu.Lock()
+	byID := t.ids[id]
+	if byID != nil {
+		t.forgetEndpoint(byID)
+	}
+	byName := t.names[name]
+	if byName != nil {
+		t.forgetEndpoint(byName)
+	}
+	t.mu.Unlock()
+	if byID != nil {
+		byID.Reset()
+	}
+	if byName != nil {
+		byName.Reset()
+	}
 }
 
 func (app *AppInstance) RemoveEndpoint(ep *connectors.Endpoint) {
@@ -452,17 +510,21 @@ func (app *AppInstance) RemoveEndpoint(ep *connectors.Endpoint) {
 // Handles are bound to the published bus ID, even if the discovery node changes in place.
 // The caller holds t.mu and must reset the stale endpoint after unlocking.
 func (t *appTransport) stageCachedEndpoint(id uint64, name string, n *etcdcli.EtcdDiscoveryNode) (cached, stale *connectors.Endpoint) {
-	cached = t.ids[id]
-	if named := t.names[name]; named != nil && named != cached {
-		if t.keys[named].id == id {
-			cached = named
-		} else {
-			t.forgetEndpoint(named)
-			stale = named
+	if id == 0 {
+		// A name-only record carries no new bus binding.
+		cached = t.names[name]
+	} else {
+		cached = t.ids[id]
+		if cached == nil || t.keys[cached].name != name {
+			if stale = t.names[name]; stale != nil {
+				t.forgetEndpoint(stale)
+			}
+			if cached != nil {
+				t.indexEndpoint(cached, id, name)
+			}
 		}
 	}
 	if cached != nil {
-		t.indexEndpoint(cached, id, name)
 		cached.StageDiscovery(n)
 	}
 	return cached, stale
@@ -506,6 +568,7 @@ func statefulPodIndex(podName string) int32 {
 	}
 	return index
 }
+
 func (app *AppInstance) GetRuntimeStatefulPodIndex() int32 {
 	return statefulPodIndex(app.runtimeConfig().pb.GetMetadata().GetName())
 }

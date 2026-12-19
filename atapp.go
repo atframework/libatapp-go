@@ -471,6 +471,10 @@ func (app *AppInstance) Init(arguments []string) (initErr error) {
 				if app.closeAllModules(remaining <= 0, initFailedModuleIndex) {
 					break
 				}
+				// Rollback has no regular tick to drain jobs handed back by exiting workers.
+				if app.workerPoolModule.IsActived() {
+					app.workerPoolModule.TickAt(app.GetSysNow())
+				}
 				time.Sleep(min(interval, max(time.Millisecond, remaining)))
 			}
 			if err := app.cleanup(initFailedModuleIndex); err != nil {

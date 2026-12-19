@@ -1547,6 +1547,327 @@ func (m *AtbusTopology) MutableData() *AtbusTopologyData {
 	return m.Data
 }
 
+// ===== Clone methods for AtbusAudpPermission ===== Message ====
+func (m *AtbusAudpPermission) Clone() *AtbusAudpPermission {
+	if m == nil {
+		return new(AtbusAudpPermission)
+	}
+	return proto.Clone(m).(*AtbusAudpPermission)
+}
+
+// ===== Merge methods for AtbusAudpPermission ===== Message ====
+func (m *AtbusAudpPermission) Merge(src *AtbusAudpPermission) {
+	if m == nil {
+		return
+	}
+	proto.Merge(m, src)
+}
+
+// ===== SlogValue methods for AtbusAudpPermission ===== Message ====
+func (m *AtbusAudpPermission) LogValue() slog.Value {
+	return slog.StringValue(pu.MessageReadableTextIndent(m))
+}
+
+// ===== GetMessageReflectType methods for AtbusAudpPermission ===== Message =====
+func (_ *AtbusAudpPermission) GetTypeID() lu.TypeID {
+	return lu.GetTypeIDOf[AtbusAudpPermission]()
+}
+
+// ===== Readonly wrapper for AtbusAudpPermission ===== Message ====
+type Readonly_AtbusAudpPermission struct {
+	protoData            *AtbusAudpPermission
+	fieldCredentialIndex uint64
+	fieldBusId           uint64
+	fieldIncoming        bool
+	fieldOutgoing        bool
+	fieldCommands        bool
+}
+
+func (r *Readonly_AtbusAudpPermission) ReadonlyProtoReflect() innerFile_atframe_atapp_conf_protoReadonlyMessage {
+	if r == nil || r.protoData == nil {
+		return nil
+	}
+	return r.protoData.ProtoReflect()
+}
+
+func (m *AtbusAudpPermission) ToReadonly() *Readonly_AtbusAudpPermission {
+	if m == nil {
+		return nil
+	}
+	clone := m.Clone()
+	ro := &Readonly_AtbusAudpPermission{protoData: clone}
+	ro.initFromProto(clone)
+	return ro
+}
+
+func (r *Readonly_AtbusAudpPermission) CloneMessage() *AtbusAudpPermission {
+	if r == nil {
+		return new(AtbusAudpPermission)
+	}
+	return r.protoData.Clone()
+}
+
+func (r *Readonly_AtbusAudpPermission) ToMessage() *AtbusAudpPermission {
+	return r.CloneMessage()
+}
+
+func (r Readonly_AtbusAudpPermission) LogValue() slog.Value {
+	return r.protoData.LogValue()
+}
+
+func (r *Readonly_AtbusAudpPermission) initFromProto(src *AtbusAudpPermission) {
+	if r == nil || src == nil {
+		return
+	}
+	r.fieldCredentialIndex = src.GetCredentialIndex()
+	r.fieldBusId = src.GetBusId()
+	r.fieldIncoming = src.GetIncoming()
+	r.fieldOutgoing = src.GetOutgoing()
+	r.fieldCommands = src.GetCommands()
+}
+
+func (r *Readonly_AtbusAudpPermission) GetCredentialIndex() uint64 {
+	if r == nil {
+		var zero uint64
+		return zero
+	}
+	return r.fieldCredentialIndex
+}
+
+func (r *Readonly_AtbusAudpPermission) GetBusId() uint64 {
+	if r == nil {
+		var zero uint64
+		return zero
+	}
+	return r.fieldBusId
+}
+
+func (r *Readonly_AtbusAudpPermission) GetIncoming() bool {
+	if r == nil {
+		var zero bool
+		return zero
+	}
+	return r.fieldIncoming
+}
+
+func (r *Readonly_AtbusAudpPermission) GetOutgoing() bool {
+	if r == nil {
+		var zero bool
+		return zero
+	}
+	return r.fieldOutgoing
+}
+
+func (r *Readonly_AtbusAudpPermission) GetCommands() bool {
+	if r == nil {
+		var zero bool
+		return zero
+	}
+	return r.fieldCommands
+}
+
+// ===== Clone methods for AtbusAudp ===== Message ====
+func (m *AtbusAudp) Clone() *AtbusAudp {
+	if m == nil {
+		return new(AtbusAudp)
+	}
+	return proto.Clone(m).(*AtbusAudp)
+}
+
+// ===== Merge methods for AtbusAudp ===== Message ====
+func (m *AtbusAudp) Merge(src *AtbusAudp) {
+	if m == nil {
+		return
+	}
+	proto.Merge(m, src)
+}
+
+// ===== SlogValue methods for AtbusAudp ===== Message ====
+func (m *AtbusAudp) LogValue() slog.Value {
+	return slog.StringValue(pu.MessageReadableTextIndent(m))
+}
+
+// ===== GetMessageReflectType methods for AtbusAudp ===== Message =====
+func (_ *AtbusAudp) GetTypeID() lu.TypeID {
+	return lu.GetTypeIDOf[AtbusAudp]()
+}
+
+// ===== Readonly wrapper for AtbusAudp ===== Message ====
+type Readonly_AtbusAudp struct {
+	protoData                 *AtbusAudp
+	fieldPermissions          []*Readonly_AtbusAudpPermission
+	fieldDisableSendCoalesce  bool
+	fieldRedundancyRatio      float64
+	fieldMaxUdp               uint32
+	fieldDisabledModes        uint32
+	fieldCombinedRegistration bool
+}
+
+func (r *Readonly_AtbusAudp) ReadonlyProtoReflect() innerFile_atframe_atapp_conf_protoReadonlyMessage {
+	if r == nil || r.protoData == nil {
+		return nil
+	}
+	return r.protoData.ProtoReflect()
+}
+
+func (m *AtbusAudp) ToReadonly() *Readonly_AtbusAudp {
+	if m == nil {
+		return nil
+	}
+	clone := m.Clone()
+	ro := &Readonly_AtbusAudp{protoData: clone}
+	ro.initFromProto(clone)
+	return ro
+}
+
+func (r *Readonly_AtbusAudp) CloneMessage() *AtbusAudp {
+	if r == nil {
+		return new(AtbusAudp)
+	}
+	return r.protoData.Clone()
+}
+
+func (r *Readonly_AtbusAudp) ToMessage() *AtbusAudp {
+	return r.CloneMessage()
+}
+
+func (r Readonly_AtbusAudp) LogValue() slog.Value {
+	return r.protoData.LogValue()
+}
+
+func (r *Readonly_AtbusAudp) initFromProto(src *AtbusAudp) {
+	if r == nil || src == nil {
+		return
+	}
+	if v := src.GetPermissions(); len(v) != 0 {
+		out := make([]*Readonly_AtbusAudpPermission, 0, len(v))
+		for _, item := range v {
+			if item == nil {
+				out = append(out, nil)
+				continue
+			}
+			out = append(out, item.ToReadonly())
+		}
+		r.fieldPermissions = out
+	} else {
+		r.fieldPermissions = nil
+	}
+	r.fieldDisableSendCoalesce = src.GetDisableSendCoalesce()
+	r.fieldRedundancyRatio = src.GetRedundancyRatio()
+	r.fieldMaxUdp = src.GetMaxUdp()
+	r.fieldDisabledModes = src.GetDisabledModes()
+	r.fieldCombinedRegistration = src.GetCombinedRegistration()
+}
+
+func (r *Readonly_AtbusAudp) GetPermissions() []*Readonly_AtbusAudpPermission {
+	if r == nil {
+		var zero []*Readonly_AtbusAudpPermission
+		return zero
+	}
+	return r.fieldPermissions
+}
+
+func (r *Readonly_AtbusAudp) GetDisableSendCoalesce() bool {
+	if r == nil {
+		var zero bool
+		return zero
+	}
+	return r.fieldDisableSendCoalesce
+}
+
+func (r *Readonly_AtbusAudp) GetRedundancyRatio() float64 {
+	if r == nil {
+		var zero float64
+		return zero
+	}
+	return r.fieldRedundancyRatio
+}
+
+func (r *Readonly_AtbusAudp) GetMaxUdp() uint32 {
+	if r == nil {
+		var zero uint32
+		return zero
+	}
+	return r.fieldMaxUdp
+}
+
+func (r *Readonly_AtbusAudp) GetDisabledModes() uint32 {
+	if r == nil {
+		var zero uint32
+		return zero
+	}
+	return r.fieldDisabledModes
+}
+
+func (r *Readonly_AtbusAudp) GetCombinedRegistration() bool {
+	if r == nil {
+		var zero bool
+		return zero
+	}
+	return r.fieldCombinedRegistration
+}
+
+// ===== Mutable methods for AtbusAudp ===== Repeated =====
+func (m *AtbusAudp) MutablePermissions() []*AtbusAudpPermission {
+	if m.Permissions == nil {
+		m.Permissions = []*AtbusAudpPermission{}
+	}
+	return m.Permissions
+}
+
+// ===== ReverseIfNil methods for AtbusAudp ===== Repeated =====
+func (m *AtbusAudp) ReverseIfNilPermissions(l int) []*AtbusAudpPermission {
+	if m.Permissions == nil {
+		m.Permissions = make([]*AtbusAudpPermission, 0, l)
+	}
+	return m.Permissions
+}
+
+// ===== Append methods for AtbusAudp ===== Repeated =====
+func (m *AtbusAudp) AppendPermissions(d *AtbusAudpPermission) {
+	if m.Permissions == nil {
+		m.Permissions = []*AtbusAudpPermission{}
+	}
+	m.Permissions = append(m.Permissions, d)
+}
+
+// ===== Append methods for AtbusAudp ===== Repeated =====
+func (m *AtbusAudp) AppendAndReversePermissions(l int, d *AtbusAudpPermission) {
+	if m.Permissions == nil {
+		m.Permissions = make([]*AtbusAudpPermission, 0, l)
+	}
+	m.Permissions = append(m.Permissions, d)
+}
+
+// ===== Add methods for AtbusAudp ===== Repeated =====
+func (m *AtbusAudp) AddPermissions() *AtbusAudpPermission {
+	if m.Permissions == nil {
+		m.Permissions = []*AtbusAudpPermission{}
+	}
+	addValue := new(AtbusAudpPermission)
+	m.Permissions = append(m.Permissions, addValue)
+	return addValue
+}
+
+// ===== Merge methods for AtbusAudp ===== Repeated =====
+func (m *AtbusAudp) MergePermissions(d []*AtbusAudpPermission) []*AtbusAudpPermission {
+	if m.Permissions == nil {
+		m.Permissions = []*AtbusAudpPermission{}
+	}
+	m.Permissions = append(m.Permissions, d...)
+	return m.Permissions
+}
+
+// ===== RemoveLast methods for AtbusAudp ===== Repeated =====
+func (m *AtbusAudp) RemoveLastPermissions() {
+	if m.Permissions == nil {
+		m.Permissions = []*AtbusAudpPermission{}
+	}
+	if len(m.Permissions) != 0 {
+		m.Permissions = m.Permissions[:len(m.Permissions)-1]
+	}
+}
+
 // ===== Clone methods for AtbusConfigure ===== Message ====
 func (m *AtbusConfigure) Clone() *AtbusConfigure {
 	if m == nil {
@@ -1601,6 +1922,7 @@ type Readonly_AtbusConfigure struct {
 	fieldSendBufferNumber       uint64
 	fieldCrypto                 *Readonly_AtbusCrypto
 	fieldCompression            *Readonly_AtbusCompression
+	fieldAudp                   *Readonly_AtbusAudp
 }
 
 func (r *Readonly_AtbusConfigure) ReadonlyProtoReflect() innerFile_atframe_atapp_conf_protoReadonlyMessage {
@@ -1729,6 +2051,11 @@ func (r *Readonly_AtbusConfigure) initFromProto(src *AtbusConfigure) {
 		r.fieldCompression = v.ToReadonly()
 	} else {
 		r.fieldCompression = nil
+	}
+	if v := src.GetAudp(); v != nil {
+		r.fieldAudp = v.ToReadonly()
+	} else {
+		r.fieldAudp = nil
 	}
 }
 
@@ -1930,6 +2257,14 @@ func (r *Readonly_AtbusConfigure) GetCompression() *Readonly_AtbusCompression {
 		return zero
 	}
 	return r.fieldCompression
+}
+
+func (r *Readonly_AtbusConfigure) GetAudp() *Readonly_AtbusAudp {
+	if r == nil {
+		var zero *Readonly_AtbusAudp
+		return zero
+	}
+	return r.fieldAudp
 }
 
 // ===== Mutable methods for AtbusConfigure ===== Repeated =====
@@ -2216,6 +2551,14 @@ func (m *AtbusConfigure) MutableCompression() *AtbusCompression {
 		m.Compression = new(AtbusCompression)
 	}
 	return m.Compression
+}
+
+// ===== Mutable methods for AtbusConfigure ===== Message =====
+func (m *AtbusConfigure) MutableAudp() *AtbusAudp {
+	if m.Audp == nil {
+		m.Audp = new(AtbusAudp)
+	}
+	return m.Audp
 }
 
 // ===== Clone methods for AtappTimer ===== Message ====

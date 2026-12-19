@@ -41,6 +41,7 @@ type EtcdDiscoveryNode struct {
 	contextID uint64
 	nameHash  [2]uint64
 	ingress   int
+	withdrawn bool
 	types.PrivateData
 	onDestroy func(*EtcdDiscoveryNode)
 	allocated bool
@@ -90,12 +91,22 @@ func (n *EtcdDiscoveryNode) CopyFrom(info *pb.AtappDiscovery, version EtcdDataVe
 	n.nameHash = hash([]byte(n.info.Name), HashSeed)
 	n.version = version
 	n.contextID = contextID
+	n.withdrawn = false
 }
 func (n *EtcdDiscoveryNode) GetDiscoveryInfo() *pb.AtappDiscovery {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	return n.info.Clone()
 }
+
+// GetRoutingKey reads the key and revision together. Withdrawn nodes remain
+// readable by DELETE observers but cannot create new outbound connections.
+func (n *EtcdDiscoveryNode) GetRoutingKey() (id uint64, name string, version EtcdDataVersion, active bool) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.info.GetId(), n.info.GetName(), n.version, !n.withdrawn
+}
+
 func (n *EtcdDiscoveryNode) GetVersion() EtcdDataVersion {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
@@ -289,6 +300,34 @@ func (s *EtcdDiscoverySet) AddNode(n *EtcdDiscoveryNode) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.addNode(n)
+}
+
+// ApplyWatchUpdate publishes a PUT or removes both matches for a DELETE (node == nil).
+// Workers may retain a previous selection after it has left the routing indexes.
+func (s *EtcdDiscoverySet) ApplyWatchUpdate(node *EtcdDiscoveryNode, info *pb.AtappDiscovery, version EtcdDataVersion, origin uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byID, byName := s.ids[info.GetId()], s.names[info.GetName()]
+	if byName == byID {
+		byName = nil
+	}
+	for _, old := range []*EtcdDiscoveryNode{byID, byName} {
+		if old != nil && old != node {
+			old.mu.Lock()
+			old.version.Update(version, node == nil)
+			old.withdrawn = true
+			old.mu.Unlock()
+			s.remove(old)
+		}
+	}
+	if node != nil {
+		node.CopyFrom(info, version, origin)
+		s.addNode(node)
+	}
+}
+
+func (s *EtcdDiscoverySet) addNode(n *EtcdDiscoveryNode) {
 	n.mu.RLock()
 	info, nameHash := n.info, n.nameHash
 	n.mu.RUnlock()

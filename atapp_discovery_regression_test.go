@@ -58,6 +58,10 @@ func TestTopologyWatcherReparentsRoute(t *testing.T) {
 	if c.GetConnectionHandleProxyBusID(4) != 3 || c.GetConnectionHandleDebugInfo(2).ProxyForCount != 0 || c.GetConnectionHandleDebugInfo(3).ProxyForCount != 1 {
 		t.Fatal("watcher left stale proxy bindings", c.GetConnectionHandleDebugInfo(4))
 	}
+	send("peer-4", "", 3)
+	if c.HasLostTopologyFlag(4) || app.GetTopologyPeer(4) == nil || c.GetConnectionHandleProxyBusID(4) != 3 {
+		t.Fatal("stale DELETE removed a newer topology")
+	}
 	send("peer-4", "", 5)
 	if !c.HasLostTopologyFlag(4) {
 		t.Fatal("delete did not start the grace period")
@@ -140,7 +144,7 @@ func TestMutableEndpointRebuildsConnectionOnIDChange(t *testing.T) {
 	}
 
 	current := advertise(43)
-	if h := current.GetReadyConnectionHandle(); h == nil || h.TargetID != 43 || !handle.IsClosing() {
+	if h := current.GetReadyConnectionHandle(); h == nil || h.TargetID != 43 || !handle.IsClosing() || old.GetID() != 42 {
 		t.Error("connection was not replaced for the new bus ID")
 	}
 	if app.GetEndpointByID(42) != nil || app.GetEndpointByID(43) != current || app.GetEndpointByName("peer") != current {
@@ -202,6 +206,20 @@ func TestMutableEndpointVersionedLookupAllocations(t *testing.T) {
 		Id: 2, Name: "remote", Metadata: &pb.AtappMetadata{Labels: map[string]string{"role": "test"}},
 	}, etcdcli.EtcdDataVersion{ModifyRevision: 1}, 1)
 	ep := app.MutableEndpoint(node)
+	// A cache hit must proceed alongside other readers without taking the write lock.
+	result := make(chan *connectors.Endpoint, 1)
+	app.transport.mu.RLock()
+	go func() { result <- app.MutableEndpoint(node) }()
+	select {
+	case cached := <-result:
+		app.transport.mu.RUnlock()
+		if cached != ep {
+			t.Fatal("read-only lookup lost the cached endpoint")
+		}
+	case <-time.After(time.Second):
+		app.transport.mu.RUnlock()
+		t.Fatal("cached lookup blocked on a transport reader")
+	}
 	allocs := testing.AllocsPerRun(100, func() {
 		if app.MutableEndpoint(node) != ep {
 			t.Fatal("cached endpoint changed")
@@ -209,6 +227,90 @@ func TestMutableEndpointVersionedLookupAllocations(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatal("unchanged discovery lookup allocated", allocs)
+	}
+}
+
+func BenchmarkMutableEndpointCached(b *testing.B) {
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	node := newDiscoveryRegressionNode(2, "peer")
+	node.UpdateVersion(etcdcli.EtcdDataVersion{ModifyRevision: 1}, true)
+	ep := app.MutableEndpoint(node)
+	b.ReportAllocs()
+	for b.Loop() {
+		if app.MutableEndpoint(node) != ep {
+			b.Fatal("lost cached endpoint")
+		}
+	}
+}
+
+func TestDiscoveryWatcherMaintainsEndpointIndexes(t *testing.T) {
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	app.AddConnector(&testListener{})
+	watch, release := app.discovery.CreateDiscoveryWatcherCallbackListWrapper(nil)
+	defer release()
+	apply := func(key, value string, revision int64) {
+		event := etcdcli.WatchPut
+		if value == "" {
+			event = etcdcli.WatchDelete
+		}
+		watch(etcdcli.WatchResponse{Events: []etcdcli.WatchEvent{{
+			Type: event, KV: etcdcli.EtcdKeyValue{Key: []byte(key), Value: []byte(value), ModRevision: revision},
+		}}})
+		app.discovery.Tick(t.Context())
+	}
+
+	apply("old-2", `{"id":2,"name":"old","listen":["test://peer"]}`, 10)
+	old := app.GetDiscoveryNodeByID(2)
+	ep := app.MutableEndpoint(old)
+	handle := ep.GetReadyConnectionHandle()
+	if handle == nil {
+		t.Fatal("no initial connection")
+	}
+	apply("new-2", `{"id":2,"name":"new","listen":["test://peer"]}`, 12)
+	renamed := app.GetDiscoveryNodeByID(2)
+	if app.GetEndpointByName("old") != nil || app.GetEndpointByName("new") != ep || ep.GetDiscovery() != renamed {
+		t.Fatal("rename was not visible before the next send")
+	}
+	// A worker may still hold the node it selected before the rename.
+	app.MutableEndpoint(old)
+	if app.GetEndpointByName("old") != nil || app.GetEndpointByName("new") != ep || ep.GetDiscovery() != renamed {
+		t.Fatal("stale lookup undid a watcher rename")
+	}
+
+	apply("new-3", `{"id":3,"name":"new","listen":["test://peer"]}`, 15)
+	if !handle.IsClosing() || app.GetEndpointByID(2) != nil || app.GetEndpointByName("new") != nil {
+		t.Fatal("replacement retained a connection bound to the previous ID")
+	}
+	current := app.MutableEndpoint(app.GetDiscoveryNodeByID(3))
+	// The second watch can lag behind the first one.
+	watch(etcdcli.WatchResponse{Snapshot: true, Header: etcdcli.EtcdResponseHeader{Revision: 14}})
+	app.discovery.Tick(t.Context())
+	apply("new-2", `{"id":2,"name":"new"}`, 12)
+	apply("new-2", "", 13)
+	app.MutableEndpoint(renamed)
+	if app.GetDiscoveryNodeByName("new") != current.GetDiscovery() || app.GetEndpointByName("new") != current ||
+		app.GetEndpointByID(2) != nil || app.GetEndpointByID(3) != current {
+		t.Fatal("stale watch or lookup displaced the replacement")
+	}
+	apply("new-3", "", 16)
+	if app.MutableEndpoint(current.GetDiscovery()) != nil {
+		t.Fatal("withdrawn node recreated an endpoint after DELETE")
+	}
+	if app.GetEndpointByID(3) != nil || app.GetEndpointByName("new") != nil || app.GetDiscoveryNodeByID(3) != nil {
+		t.Fatal("delete retained endpoint or discovery indexes")
+	}
+}
+
+func TestMutableEndpointNameOnlyKeepsBusBinding(t *testing.T) {
+	app := newDiscoveryRegressionApp(1, "local")
+	defer app.closeTransport()
+	ep := app.MutableEndpoint(newDiscoveryRegressionNode(2, "peer"))
+	byName := newDiscoveryRegressionNode(0, "peer")
+	app.handleDiscoveryEvent(etcdcli.WatchPut, byName)
+	if app.MutableEndpoint(byName) != ep || ep.GetID() != 2 || app.GetEndpointByID(2) != ep || app.GetEndpointByName("peer") != ep {
+		t.Fatal("name-only lookup invalidated the published bus ID")
 	}
 }
 
@@ -274,8 +376,20 @@ func TestDiscoveryDeleteRemovesDistinctIDAndNameEndpoints(t *testing.T) {
 	// A delete can race with index updates: its ID and name may still refer to two stale endpoint objects.
 	app := newDiscoveryRegressionApp(7, "local")
 	changed := newDiscoveryRegressionNode(42, "shared")
-	byID := connectors.NewEndpoint(time.Second, 0, 0, nil)
+	var canceled bool
+	byID := connectors.NewEndpoint(time.Second, 0, 0, func(Message, connectors.Code) {
+		canceled = true
+		if app.GetEndpointByName("shared") != nil {
+			t.Error("cancellation observed a partially applied DELETE")
+		}
+	})
 	byID.UpdateDiscovery(changed)
+	if code := byID.PushForwardMessage(&Message{Data: []byte("pending")}, time.Now()); code != connectors.OK {
+		t.Fatal(code)
+	}
+	handle := connectors.NewConnectionHandle(&testListener{}, 42)
+	handle.SetReady()
+	byID.AddConnectionHandle(handle)
 	byName := connectors.NewEndpoint(time.Second, 0, 0, nil)
 	byName.UpdateDiscovery(newDiscoveryRegressionNode(43, "other"))
 	app.transport.indexEndpoint(byID, 42, "old")
@@ -291,6 +405,9 @@ func TestDiscoveryDeleteRemovesDistinctIDAndNameEndpoints(t *testing.T) {
 	}}})
 	app.discovery.Tick(t.Context())
 
+	if !canceled {
+		t.Fatal("no pending message cancellation")
+	}
 	if len(app.transport.ids) != 0 || len(app.transport.names) != 0 {
 		t.Fatal("delete retained stale endpoint indexes", app.transport.ids, app.transport.names)
 	}

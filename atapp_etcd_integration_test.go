@@ -189,6 +189,20 @@ func TestLiveEtcdDiscovery(t *testing.T) {
 	if got[0] != "from alpha" {
 		t.Fatal(got)
 	}
+	// Route a worker's selection through the same endpoint as the named send.
+	beta := a.GetDiscoveryNodeByName("beta")
+	sent := make(chan error, 1)
+	require.Equal(t, connectors.OK, a.GetWorkerPoolModule().Spawn(func(WorkerContext) {
+		sent <- a.SendMessageToNode(beta, &Message{Type: 18, Data: []byte("from worker")})
+	}))
+	select {
+	case err := <-sent:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker send did not return")
+	}
+	pump(func() bool { return len(got) >= 2 })
+	require.Equal(t, "from worker", got[1])
 	if cpp := os.Getenv("ATAPP_TEST_CPP_ECHO"); cpp != "" {
 		path := config(303, "cpp")
 		runTestProcess(t, dir, cpp, "-c", path, "-p", filepath.Join(dir, "cpp.pid"), "start")
@@ -324,8 +338,14 @@ func TestLiveEtcdDiscovery(t *testing.T) {
 	}
 	b.discovery.DisableDiscovery()
 	pump(func() bool { return a.discovery.GetGlobalDiscovery().GetNodeByID(302) == nil })
+	require.Nil(t, a.GetEndpointByID(302))
+	require.Nil(t, a.GetEndpointByName("beta"))
+	require.Nil(t, a.MutableEndpoint(beta))
 	b.discovery.EnableDiscovery()
 	pump(func() bool { return a.discovery.GetGlobalDiscovery().GetNodeByID(302) != nil })
+	require.NoError(t, a.SendMessageByName("beta", 19, []byte("rejoined")))
+	pump(func() bool { return len(got) >= 3 })
+	require.Equal(t, "rejoined", got[2])
 
 	require.NoError(t, b.Stop())
 	pump(func() bool { return b.IsClosed() && a.discovery.GetGlobalDiscovery().GetNodeByID(302) == nil })

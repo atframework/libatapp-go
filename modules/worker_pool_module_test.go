@@ -38,9 +38,9 @@ func TestWorkerPoolBasicSpawnAndStopDrain(t *testing.T) {
 	require.NoError(t, m.Init(context.Background()))
 	m.Active()
 
-	require.Eventually(t, func() bool {
-		return m.GetCurrentWorkerCount() == 2
-	}, 2*time.Second, 5*time.Millisecond)
+	// C++ keeps the configured slots idle until the first worker request.
+	m.Tick(t.Context())
+	require.Zero(t, m.GetCurrentWorkerCount())
 	require.Equal(t, 2, m.GetConfigureWorkerMinCount())
 	require.Equal(t, 2, m.GetConfigureWorkerMaxCount())
 	require.Equal(t, 4, m.GetConfigureWorkerQueueSize())
@@ -52,6 +52,7 @@ func TestWorkerPoolBasicSpawnAndStopDrain(t *testing.T) {
 	}, &selected)
 	require.Equal(t, types.EN_ATAPP_ERR_SUCCESS, code)
 	require.NotZero(t, selected.WorkerID)
+	require.Equal(t, 2, m.GetCurrentWorkerCount())
 
 	got := <-done
 	require.Equal(t, selected.WorkerID, got.WorkerID)
@@ -174,6 +175,8 @@ func TestWorkerPoolForeachStableAndEventCallbacks(t *testing.T) {
 	other.RemoveEventCallbackOnWorkerCreated(hCreated)
 
 	require.NoError(t, m.Init(context.Background()))
+	require.Zero(t, created.Load())
+	require.Equal(t, types.EN_ATAPP_ERR_SUCCESS, m.Spawn(func(WorkerContext) {}))
 	require.Equal(t, int32(3), created.Load())
 	require.Eventually(t, func() bool {
 		return startedCount.Load() == 3
@@ -254,9 +257,9 @@ func TestWorkerPoolDynamicScalingAndCpuStats(t *testing.T) {
 	require.NoError(t, m.Reload())
 	require.NoError(t, m.Init(context.Background()))
 
-	require.Eventually(t, func() bool {
-		return m.GetCurrentWorkerCount() == 1
-	}, time.Second, 5*time.Millisecond)
+	require.Zero(t, m.GetCurrentWorkerCount())
+	require.Equal(t, types.EN_ATAPP_ERR_SUCCESS, m.Spawn(func(WorkerContext) {}))
+	require.Equal(t, 1, m.GetCurrentWorkerCount())
 
 	base := time.Now()
 	// Sync checkpoints to base while idle.
@@ -274,6 +277,8 @@ func TestWorkerPoolDynamicScalingAndCpuStats(t *testing.T) {
 
 	// After 2s (>= 1s scale-up window, < 5s scale-down window), queue backlog triggers scale-up!
 	m.TickAt(base.Add(2 * time.Second))
+	require.Greater(t, m.GetConfigureWorkerExceptCount(), 1)
+	require.Equal(t, types.EN_ATAPP_ERR_SUCCESS, m.Spawn(func(WorkerContext) {}))
 	require.Greater(t, m.GetCurrentWorkerCount(), 1)
 
 	close(release)

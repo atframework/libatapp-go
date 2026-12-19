@@ -575,8 +575,10 @@ func (c *ConnectorAtbus) routeDiscovery(r *busRoute, id uint64) *etcdcli.EtcdDis
 	if c.discovery != nil {
 		return c.discovery.GetNodeByID(id)
 	}
-	if r != nil && r.discovery != nil && r.discovery.GetDiscoveryInfo().GetId() == id {
-		return r.discovery
+	if r != nil && r.discovery != nil {
+		if target, _, _, active := r.discovery.GetRoutingKey(); active && target == id {
+			return r.discovery
+		}
 	}
 	return nil
 }
@@ -948,12 +950,12 @@ func (c *ConnectorAtbus) ReloadEndpointDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 	if c.node == nil {
 		return
 	}
-	info := n.GetDiscoveryInfo()
-	if info.GetId() == 0 {
+	id, _, _, active := n.GetRoutingKey()
+	if !active || id == 0 {
 		return
 	}
-	if ep := c.node.GetEndpoint(bt.BusIdType(info.Id)); ep != nil {
-		c.reloadPeerEndpoint(ep, info)
+	if ep := c.node.GetEndpoint(bt.BusIdType(id)); ep != nil {
+		c.reloadPeerEndpoint(ep, n.GetDiscoveryInfo())
 	}
 }
 
@@ -967,24 +969,24 @@ func (c *ConnectorAtbus) UpdateDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 	if c.node == nil {
 		return
 	}
-	info := n.GetDiscoveryInfo()
-	if info == nil {
+	id, _, _, active := n.GetRoutingKey()
+	if !active || id == 0 {
 		return
 	}
-	if d := c.dials[info.Id]; d != nil && d.waiting {
+	if d := c.dials[id]; d != nil && d.waiting {
 		d.next = time.Time{}
 		d.waiting = false
-		for h, r := range c.peers[info.Id].routes {
+		for h, r := range c.peers[id].routes {
 			if r.dial == d {
 				if c.connect(h, r, now, r.proxy != 0) == NoConnection {
 					c.wakeRoute(h, r)
 				}
 			}
 		}
-		c.schedule(info.Id)
+		c.schedule(id)
 	}
-	if ep := c.node.GetEndpoint(bt.BusIdType(info.Id)); ep != nil {
-		c.reloadPeerEndpoint(ep, info)
+	if ep := c.node.GetEndpoint(bt.BusIdType(id)); ep != nil {
+		c.reloadPeerEndpoint(ep, n.GetDiscoveryInfo())
 	}
 }
 

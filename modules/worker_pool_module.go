@@ -492,15 +492,17 @@ func (w *poolWorker) run() {
 
 	m.workerMu.Lock()
 	w.status.Store(uint32(workerStatusExiting))
-	m.workerMu.Unlock()
-
-	for {
-		job, ok := w.popJob()
-		if !ok {
-			break
-		}
-		m.pushSharedJob(job)
+	// Stop must see pending work either on the worker or in the shared queue.
+	w.jobsMu.Lock()
+	if len(w.privateJobs) > 0 {
+		m.sharedMu.Lock()
+		m.sharedJobs = append(m.sharedJobs, w.privateJobs...)
+		m.sharedMu.Unlock()
+		w.privateJobs = nil
+		w.pendingLen.Store(0)
 	}
+	w.jobsMu.Unlock()
+	m.workerMu.Unlock()
 
 	exitCtx := w.getContext()
 	for _, fn := range m.onWorkerExiting.collect() {
@@ -769,9 +771,8 @@ func (m *WorkerPoolModule) applyConfigure() {
 	m.lastScalingUpCheckpoint = time.Unix(0, 0)
 	m.lastScalingDownCheckpoint = time.Unix(0, 0)
 	m.statsMu.Unlock()
+	// As in libatapp, selecting a worker or rebalancing queued jobs starts it.
 	m.needScalingUp.Store(true)
-	m.doScalingUp()
-	m.internalReduceWorkers()
 }
 
 func (m *WorkerPoolModule) getScalingConfig() scalingConfigure {
@@ -884,7 +885,6 @@ func (m *WorkerPoolModule) TickAt(now time.Time) int {
 	if m.expectWorkers.Swap(expectWorkers) != expectWorkers {
 		m.needScalingUp.Store(true)
 	}
-	m.doScalingUp()
 	if needAutofix {
 		m.internalAutofixWorkers()
 	} else {
@@ -1011,13 +1011,13 @@ func (m *WorkerPoolModule) doScalingUp() {
 	if !m.needScalingUp.Load() || m.closing.Load() {
 		return
 	}
-	expect := int(m.expectWorkers.Load())
 	var created []*poolWorker
 	m.workerMu.Lock()
-	if !m.needScalingUp.Swap(false) {
+	if m.closing.Load() || !m.needScalingUp.Swap(false) {
 		m.workerMu.Unlock()
 		return
 	}
+	expect := int(m.expectWorkers.Load())
 	for i := len(m.workers); i < expect; i++ {
 		uid := globalWorkerUniqueID.Add(1)
 		w := newPoolWorker(m, uint32(i+1), uid)

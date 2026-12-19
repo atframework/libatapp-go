@@ -490,7 +490,7 @@ func (m *ServiceDiscoveryModule) apply(f watchFrame) {
 			oldTopology = map[uint64]etcdcli.EtcdDataVersion{}
 			m.mu.RLock()
 			for id, e := range m.topology {
-				if e.ContextID == f.source.id {
+				if e.ContextID == f.source.id && !olderRevision(f.data.Header.Revision, e.Version) {
 					oldTopology[id] = e.Version
 				}
 			}
@@ -498,7 +498,7 @@ func (m *ServiceDiscoveryModule) apply(f watchFrame) {
 		} else {
 			oldNodes = map[*etcdcli.EtcdDiscoveryNode]bool{}
 			for _, n := range m.nodes.GetSortedNodes(nil) {
-				if n.GetContextAddr() == f.source.id {
+				if n.GetContextAddr() == f.source.id && !olderRevision(f.data.Header.Revision, n.GetVersion()) {
 					oldNodes[n] = true
 				}
 			}
@@ -568,9 +568,20 @@ func (m *ServiceDiscoveryModule) apply(f watchFrame) {
 	}
 }
 
+// Revisions are ordered only within one cluster. Custom watchers can omit them.
+func olderRevision(revision int64, current etcdcli.EtcdDataVersion) bool {
+	return revision > 0 && revision < current.ModifyRevision
+}
+
 func (m *ServiceDiscoveryModule) applyNode(origin uint64, t etcdcli.EtcdWatchEvent, info *pb.AtappDiscovery, v etcdcli.EtcdDataVersion, byID, byName *etcdcli.EtcdDiscoveryNode) {
 	if byID == byName && byID != nil && byID.GetContextAddr() != origin {
 		return
+	}
+	// The by_id and by_name streams can deliver the same change at different times.
+	for _, n := range []*etcdcli.EtcdDiscoveryNode{byID, byName} {
+		if n != nil && n.GetContextAddr() == origin && olderRevision(v.ModifyRevision, n.GetVersion()) {
+			return
+		}
 	}
 	if t == etcdcli.WatchDelete {
 		if byID != byName &&
@@ -578,21 +589,16 @@ func (m *ServiceDiscoveryModule) applyNode(origin uint64, t etcdcli.EtcdWatchEve
 			(byName == nil || byName.GetContextAddr() != origin) {
 			return
 		}
-		if byID != nil {
-			byID.UpdateVersion(v, true)
-			m.nodes.RemoveNode(byID)
-		}
-		if byName != nil && byName != byID {
-			byName.UpdateVersion(v, true)
-			m.nodes.RemoveNode(byName)
-		}
 		notify := byName
 		if notify == nil {
 			notify = byID
 		}
 		if notify != nil {
+			m.nodes.ApplyWatchUpdate(nil, info, v, origin)
 			// The original DELETE key can match two endpoints even though observers receive one cached node.
-			if app, ok := m.owner.(interface {
+			if app, ok := m.owner.(interface{ RemoveEndpoints(uint64, string) }); ok {
+				app.RemoveEndpoints(info.Id, info.Name)
+			} else if app, ok := m.owner.(interface {
 				RemoveEndpointByID(uint64)
 				RemoveEndpointByName(string)
 			}); ok {
@@ -628,13 +634,7 @@ func (m *ServiceDiscoveryModule) applyNode(origin uint64, t etcdcli.EtcdWatchEve
 	if node == nil {
 		node = etcdcli.NewEtcdDiscoveryNode()
 	}
-	for _, old := range []*etcdcli.EtcdDiscoveryNode{byID, byName} {
-		if old != nil && old != node {
-			old.UpdateVersion(v, false)
-		}
-	}
-	node.CopyFrom(info, v, origin)
-	m.nodes.AddNode(node)
+	m.nodes.ApplyWatchUpdate(node, info, v, origin)
 	m.notifyDiscovery(t, node)
 }
 
@@ -654,8 +654,12 @@ func (m *ServiceDiscoveryModule) applyTopology(origin uint64, t etcdcli.EtcdWatc
 	}
 	m.mu.Lock()
 	old, found := m.topology[info.Id]
+	if found && (old.ContextID != origin || olderRevision(version.ModifyRevision, old.Version)) {
+		m.mu.Unlock()
+		return
+	}
 	if t == etcdcli.WatchDelete {
-		if !found || old.ContextID != origin {
+		if !found {
 			m.mu.Unlock()
 			return
 		}
@@ -663,10 +667,6 @@ func (m *ServiceDiscoveryModule) applyTopology(origin uint64, t etcdcli.EtcdWatc
 		delete(m.topology, info.Id)
 	} else {
 		if found {
-			if old.ContextID != origin {
-				m.mu.Unlock()
-				return
-			}
 			next := old.Version
 			next.Update(version, true)
 			if next == old.Version {

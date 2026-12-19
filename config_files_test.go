@@ -6,8 +6,38 @@ import (
 	"slices"
 	"testing"
 
+	pb "github.com/atframework/libatapp-go/protocol/atframe"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestCppConnectorConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "connector.yaml")
+	const data = `atapp:
+  bus:
+    crypto:
+      key_exchange_type: x25519-ml-kem-768
+    audp:
+      max_udp: 1300
+      permissions:
+        - {bus_id: 42, outgoing: true}
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app := NewAppInstance()
+	if err := app.LoadConfig(path, "atapp", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	bus := app.config.ConfigPb.GetBus()
+	if bus.GetCrypto().GetKeyExchangeType() != pb.ATAPP_CRYPTO_KEY_EXCHANGE_TYPE_ATAPP_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768 {
+		t.Fatal("missing C++ key exchange alias")
+	}
+	audp := bus.GetAudp()
+	if audp.GetMaxUdp() != 1300 || audp.GetDisableSendCoalesce() || len(audp.GetPermissions()) != 1 ||
+		audp.Permissions[0].GetBusId() != 42 || !audp.Permissions[0].GetOutgoing() {
+		t.Fatal("AUDP configuration differs", audp)
+	}
+}
 
 func TestCppINIConfiguration(t *testing.T) {
 	a := NewAppInstance()

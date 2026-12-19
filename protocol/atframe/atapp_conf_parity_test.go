@@ -11,7 +11,7 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
-// protoc --descriptor_set_out=cpp-atapp.protoset atframe/atapp_conf.proto, C++ df6b7f6.
+// protoc --descriptor_set_out=cpp-atapp.protoset atframe/atapp_conf.proto, C++ ed588cd.
 func TestCppConfigureDescriptor(t *testing.T) {
 	set := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{protodesc.ToFileDescriptorProto(File_atframe_atapp_conf_proto)}}
 	if path := os.Getenv("ATAPP_TEST_CPP_PROTOSET"); path != "" {
@@ -31,7 +31,7 @@ func TestCppConfigureDescriptor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const reference = "2b0c0d4aa1c60ea5e4f35db1c69542297dcc868b1c1fb61018fbaa2e6e0afd5d"
+	const reference = "d85bca0e96d8b2815027897b69df4d4fe4b4c1d623719571aeaf4dbeecbe5955"
 	if got := fmt.Sprintf("%x", sha256.Sum256(b)); got != reference {
 		t.Fatalf("C++ schema fingerprint %s, got %s", reference, got)
 	}

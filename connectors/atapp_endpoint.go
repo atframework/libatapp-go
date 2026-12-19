@@ -181,6 +181,8 @@ type pendingMessage struct {
 type Endpoint struct {
 	waker                      *EndpointWaker
 	discovery                  *etcdcli.EtcdDiscoveryNode
+	appliedID                  uint64
+	appliedName                string
 	appliedVersion             etcdcli.EtcdDataVersion
 	appliedInheritedLabelsHash uint64
 	onUpdateDiscovery          func(*etcdcli.EtcdDiscoveryNode)
@@ -453,6 +455,13 @@ func (e *Endpoint) UpdateDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 	e.FlushDiscovery()
 }
 
+// HasAppliedDiscovery checks a versioned watch record against the last applied label policy.
+func (e *Endpoint) HasAppliedDiscovery(n *etcdcli.EtcdDiscoveryNode, name string, version etcdcli.EtcdDataVersion, labelsHash uint64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.discovery == n && e.appliedName == name && e.appliedVersion == version && e.appliedInheritedLabelsHash == labelsHash
+}
+
 // StageDiscovery updates the node while the caller maintains its endpoint indexes.
 // Call FlushDiscovery after releasing the index lock.
 func (e *Endpoint) StageDiscovery(n *etcdcli.EtcdDiscoveryNode) {
@@ -468,12 +477,19 @@ func (e *Endpoint) StageDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 	sameNode := e.discovery == n
 	e.discovery = n
 	if n == nil {
+		e.appliedID, e.appliedName = 0, ""
 		e.appliedVersion = etcdcli.EtcdDataVersion{}
 		e.appliedInheritedLabelsHash = 0
 		e.notifyPending = false
 		return
 	}
-	ver := n.GetVersion()
+	// A node can be republished in place before the old handle is closed.
+	// Keep the bound identity for cancellation and name-only notifications.
+	id, name, ver, _ := n.GetRoutingKey()
+	if id != 0 || e.appliedName != name {
+		e.appliedID = id
+	}
+	e.appliedName = name
 	if (ver.CreateRevision != 0 || ver.ModifyRevision != 0 || ver.Version != 0 || e.notifying && sameNode) &&
 		e.appliedVersion == ver &&
 		e.appliedInheritedLabelsHash == currentInheritedHash {
@@ -516,17 +532,15 @@ func (e *Endpoint) GetDiscovery() *etcdcli.EtcdDiscoveryNode {
 }
 
 func (e *Endpoint) GetID() uint64 {
-	if n := e.GetDiscovery(); n != nil {
-		return n.GetDiscoveryInfo().Id
-	}
-	return 0
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.appliedID
 }
 
 func (e *Endpoint) GetName() string {
-	if n := e.GetDiscovery(); n != nil {
-		return n.GetDiscoveryInfo().Name
-	}
-	return ""
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.appliedName
 }
 
 func (e *Endpoint) GetPendingMessageSize() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.bytes }
