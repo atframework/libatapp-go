@@ -14,6 +14,7 @@ import (
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
 	types "github.com/atframework/libatapp-go/types"
 	wire "github.com/atframework/libatbus-go/protocol"
+	"google.golang.org/protobuf/proto"
 )
 
 type appTransport struct {
@@ -27,12 +28,43 @@ type appTransport struct {
 	keys       map[*connectors.Endpoint]endpointKey
 	bus        connectors.ConnectorAtbus
 	loop       connectors.ConnectorLoopback
+	local      localDiscoveryCache // In-flight edits can outlive transport shutdown.
+	self       atomic.Pointer[localEndpoint]
 	closed     bool
+}
+
+// A local endpoint shares the lifetime of the ID and name indexes. Its discovery
+// can be replaced without closing the loopback handle.
+type localEndpoint struct {
+	endpointKey
+	ep   *connectors.Endpoint
+	node *etcdcli.EtcdDiscoveryNode
+}
+
+type localDiscoveryCache struct {
+	mu      sync.Mutex
+	current atomic.Pointer[localDiscoverySnapshot]
+}
+
+type localDiscoverySnapshot struct {
+	discovery     *pb.AtappDiscovery
+	topology      *pb.AtappTopologyInfo
+	node          *etcdcli.EtcdDiscoveryNode
+	listenVersion uint64
 }
 
 type endpointKey struct {
 	id   uint64
 	name string
+}
+
+// A lookup can supply only an ID or a name. Every supplied key must agree.
+func (k endpointKey) matches(id uint64, name string) bool {
+	return (id != 0 || name != "") && (id == 0 || id == k.id) && (name == "" || name == k.name)
+}
+
+func (k endpointKey) overlaps(id uint64, name string) bool {
+	return id != 0 && id == k.id || name != "" && name == k.name
 }
 
 func NewAppInstance() *AppInstance { return CreateAppInstance() }
@@ -66,31 +98,169 @@ func (app *AppInstance) listen(addr string) connectors.Code {
 	if !ok {
 		return connectors.ChannelNotSupported
 	}
-	return listener.OnStartListen(addr)
+	before := t.bus.ListenVersion()
+	code := listener.OnStartListen(addr)
+	if code == connectors.OK && t.bus.ListenVersion() != before {
+		app.discovery.SetMaybeUpdateKeepaliveDiscoveryValue()
+		app.refreshSelfEndpoint()
+	}
+	return code
 }
 
 func (app *AppInstance) Listen(addr string) error { return app.listen(addr).Err() }
 
-func (app *AppInstance) PackDiscovery() *pb.AtappDiscovery {
-	state := app.runtimeConfig()
-	cfg := state.pb
-	index := statefulPodIndex(cfg.GetMetadata().GetName())
-	out := &pb.AtappDiscovery{Id: state.id, Name: state.name, Hostname: state.host, Pid: int32(os.Getpid()), Identity: cfg.GetIdentity(), HashCode: state.hash, TypeId: cfg.GetTypeId(), TypeName: cfg.GetTypeName(), Version: app.GetAppVersion(), Runtime: &pb.AtappDiscoveryRuntime{StatefulPodIndex: index}, Metadata: cfg.GetMetadata().Clone(), Listen: cfg.GetBus().GetListen(), Gateways: cfg.GetBus().GetGateways(), AtbusProtocolVersion: uint64(wire.ATBUS_PROTOCOL_CONST_ATBUS_PROTOCOL_VERSION), AtbusProtocolMinVersion: uint64(wire.ATBUS_PROTOCOL_CONST_ATBUS_PROTOCOL_MINIMAL_VERSION)}
-	if cfg.GetArea() != nil {
-		out.Area = cfg.Area
-	}
-	if listen, _, ok := app.transport.bus.Info(); ok {
-		out.Listen = listen
-	}
-	return out.Clone()
+func (c *localDiscoveryCache) owns(n *etcdcli.EtcdDiscoveryNode) bool {
+	s := c.current.Load()
+	return s != nil && s.node == n
 }
 
-func (app *AppInstance) PackTopology() *pb.AtappTopologyInfo {
-	state := app.runtimeConfig()
+func (c *localDiscoveryCache) publish(s *localDiscoverySnapshot) {
+	if s.node == nil {
+		s.node = etcdcli.NewLocalDiscoveryNode(s.discovery)
+	}
+	c.current.Store(s)
+}
+
+func (app *AppInstance) localDiscovery() *localDiscoverySnapshot {
+	c := &app.transport.local
+	if s := c.current.Load(); s != nil && s.listenVersion == app.transport.bus.ListenVersion() {
+		return s
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.current.Load()
+	if s == nil || s.listenVersion != app.transport.bus.ListenVersion() {
+		s = app.buildLocalDiscovery(app.runtimeConfig(), s)
+		c.publish(s)
+	}
+	return s
+}
+
+// Configuration publication is the only place that compares full discovery records.
+// Reset retired endpoints after releasing the configuration locks.
+func (app *AppInstance) publishRuntimeConfig(state *runtimeConfig) (retired []*connectors.Endpoint) {
+	c := &app.transport.local
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	previous, old := app.liveConfig.Load(), c.current.Load()
+	next := app.buildLocalDiscovery(*state, nil)
+	if old != nil && previous != nil &&
+		previous.inheritedLabelsHash == state.inheritedLabelsHash && proto.Equal(old.discovery, next.discovery) {
+		next.discovery = old.discovery
+		next.node = old.node
+	}
+	// Setup can assign an ID or name after a connector has already cached a
+	// peer. Retire those handles before the new identity becomes routable.
+	if previous == nil || previous.id != state.id || previous.name != state.name {
+		t := &app.transport
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		self := t.self.Load()
+		if self == nil || self.id != state.id || self.name != state.name {
+			if self != nil {
+				t.forgetEndpoint(self.ep)
+				retired = append(retired, self.ep)
+			}
+			if ep := t.ids[state.id]; ep != nil {
+				t.forgetEndpoint(ep)
+				retired = append(retired, ep)
+			}
+			if ep := t.names[state.name]; ep != nil {
+				t.forgetEndpoint(ep)
+				retired = append(retired, ep)
+			}
+		}
+	}
+	app.liveConfig.Store(state)
+	c.publish(next)
+	return retired
+}
+
+// Construct a fresh protobuf header without copying protobuf's internal state.
+func (app *AppInstance) newDiscoveryRecord(state runtimeConfig) *pb.AtappDiscovery {
 	cfg := state.pb
-	_, up, _ := app.transport.bus.Info()
-	out := &pb.AtappTopologyInfo{Id: state.id, Name: state.name, Pid: int32(os.Getpid()), Hostname: state.host, Identity: cfg.GetIdentity(), Version: app.GetAppVersion(), UpstreamId: up, Data: cfg.GetBus().GetTopology().GetData()}
-	return out.Clone()
+	return &pb.AtappDiscovery{
+		Id:                      state.id,
+		Name:                    state.name,
+		Hostname:                state.host,
+		Pid:                     int32(os.Getpid()),
+		Identity:                cfg.GetIdentity(),
+		HashCode:                state.hash,
+		TypeId:                  cfg.GetTypeId(),
+		TypeName:                cfg.GetTypeName(),
+		Version:                 app.config.AppVersion,
+		AtbusProtocolVersion:    uint64(wire.ATBUS_PROTOCOL_CONST_ATBUS_PROTOCOL_VERSION),
+		AtbusProtocolMinVersion: uint64(wire.ATBUS_PROTOCOL_CONST_ATBUS_PROTOCOL_MINIMAL_VERSION),
+	}
+}
+
+// A listener or version change preserves runtime edits. Only configuration
+// publication imports metadata and area from the loaded protobuf.
+func (app *AppInstance) buildLocalDiscovery(state runtimeConfig, previous *localDiscoverySnapshot) *localDiscoverySnapshot {
+	cfg := state.pb
+	d := app.newDiscoveryRecord(state)
+	listenVersion := app.transport.bus.ListenVersion()
+	listen, upstream, active := app.transport.bus.Info()
+	if !active {
+		listen = slices.Clone(cfg.GetBus().GetListen())
+	}
+	if previous == nil {
+		d.Area = cfg.GetArea()
+		d.Metadata = cfg.GetMetadata()
+		d.Gateways = cfg.GetBus().GetGateways()
+		d = d.Clone()
+		d.MutableMetadata()
+		d.Runtime = &pb.AtappDiscoveryRuntime{StatefulPodIndex: statefulPodIndex(d.Metadata.Name)}
+	} else {
+		old := previous.discovery
+		d.Area, d.Metadata, d.Runtime, d.Gateways = old.Area, old.Metadata, old.Runtime, old.Gateways
+	}
+	d.Listen = listen
+	topology := &pb.AtappTopologyInfo{
+		Id: d.Id, Name: d.Name, Hostname: d.Hostname, Pid: d.Pid, Identity: d.Identity, Version: d.Version,
+		UpstreamId: upstream,
+	}
+	topology.Data = cfg.GetBus().GetTopology().GetData()
+	if old := app.transport.local.current.Load(); old != nil && proto.Equal(old.topology, topology) {
+		topology = old.topology
+	} else if topology.Data != nil {
+		topology.Data = topology.Data.Clone()
+	}
+	return &localDiscoverySnapshot{
+		discovery: d, topology: topology,
+		listenVersion: listenVersion,
+	}
+}
+
+// PackDiscovery returns a zero-copy view. Call ToMessage for an editable copy.
+func (app *AppInstance) PackDiscovery() pb.Readonly_AtappDiscovery {
+	return app.localDiscovery().discovery.AsReadonly()
+}
+
+// PackTopology returns a zero-copy view. Call ToMessage for an editable copy.
+func (app *AppInstance) PackTopology() pb.Readonly_AtappTopologyInfo {
+	c := &app.transport.local
+	for {
+		s := c.current.Load()
+		if s == nil {
+			s = app.localDiscovery()
+		}
+		upstream := app.transport.bus.UpstreamID()
+		if s.topology.UpstreamId == upstream {
+			return s.topology.AsReadonly()
+		}
+		// Upstream changes independently of configuration. Keep the old record
+		// intact for lastTopology and share its immutable label data.
+		next := *s
+		t := s.topology
+		next.topology = &pb.AtappTopologyInfo{
+			Id: t.Id, Name: t.Name, Hostname: t.Hostname, Pid: t.Pid, Identity: t.Identity,
+			Version: t.Version, Data: t.Data, UpstreamId: upstream,
+		}
+		if c.current.CompareAndSwap(s, &next) {
+			return next.topology.AsReadonly()
+		}
+	}
 }
 
 func (app *AppInstance) setupTransport() {
@@ -103,6 +273,14 @@ func (app *AppInstance) setupTransport() {
 	app.AddConnector(&t.loop)
 	app.AddConnector(&t.bus)
 	t.bus.SetNowFunc(app.GetSysNow)
+	// The connector holds its mutex while selecting a gateway. Rebuilding a
+	// snapshot here would call bus.Info and acquire that same mutex again.
+	t.bus.SetLocalMetadataSource(func() pb.Readonly_AtappMetadata {
+		if s := t.local.current.Load(); s != nil {
+			return s.discovery.Metadata.AsReadonly()
+		}
+		return pb.Readonly_AtappMetadata{}
+	})
 	t.bus.SetCommandHandler(app.discoveryCommand)
 	app.discovery = modules.NewServiceDiscoveryModule(app)
 	t.bus.SetDiscoverySet(app.discovery.GetGlobalDiscoverySet())
@@ -122,9 +300,21 @@ func (app *AppInstance) handleDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *et
 	registered := slices.Clone(t.registered)
 	var ep, stale *connectors.Endpoint
 	if event == etcdcli.WatchPut {
-		id, name, _, _ := n.GetRoutingKey()
-		// Only a published replacement can evict a connected peer by name alone.
-		if id == 0 || t.ids[id] != nil || (t.names[name] != nil && app.GetDiscoveryNodeByName(name) == n) {
+		id, name, _, active := n.GetRoutingKey()
+		state := app.runtimeConfig()
+		own := endpointKey{state.id, state.name}
+		// Reserve both local keys even before the first loopback send. A
+		// conflicting publication can invalidate a peer, never take over self.
+		if active && own.overlaps(id, name) {
+			if id != 0 && id != own.id && app.GetDiscoveryNodeByID(id) == n {
+				stale = t.ids[id]
+			} else if name != "" && name != own.name && app.GetDiscoveryNodeByName(name) == n {
+				stale = t.names[name]
+			}
+			if stale != nil {
+				t.forgetEndpoint(stale)
+			}
+		} else if active && (id == 0 || t.ids[id] != nil || (t.names[name] != nil && app.GetDiscoveryNodeByName(name) == n)) {
 			ep, stale = t.stageCachedEndpoint(id, name, n)
 		}
 	}
@@ -146,6 +336,9 @@ func (app *AppInstance) handleDiscoveryEvent(event etcdcli.EtcdWatchEvent, n *et
 
 func (app *AppInstance) GetEndpointByID(id uint64) *connectors.Endpoint {
 	t := &app.transport
+	if self := t.self.Load(); self != nil && id != 0 && self.id == id {
+		return app.currentSelfEndpoint(self)
+	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.ids[id]
@@ -153,6 +346,9 @@ func (app *AppInstance) GetEndpointByID(id uint64) *connectors.Endpoint {
 
 func (app *AppInstance) GetEndpointByName(name string) *connectors.Endpoint {
 	t := &app.transport
+	if self := t.self.Load(); self != nil && name != "" && self.name == name {
+		return app.currentSelfEndpoint(self)
+	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.names[name]
@@ -166,13 +362,18 @@ func (app *AppInstance) GetDiscoveryNodeByName(name string) *etcdcli.EtcdDiscove
 	return app.discovery.GetGlobalDiscoverySet().GetNodeByName(name)
 }
 
-func (app *AppInstance) MatchGateway(g *pb.AtappGateway) bool {
-	state := app.runtimeConfig()
-	return connectors.MatchGateway(g, state.host, state.pb.GetMetadata())
+func (app *AppInstance) MatchGateway(g pb.Readonly_AtappGateway) bool {
+	d := app.PackDiscovery()
+	return connectors.MatchGateway(g, d.GetHostname(), d.GetMetadata())
 }
 
 func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connectors.Endpoint {
-	if app.IsClosing() || n == nil {
+	return app.mutableEndpoint(n, app.transport.local.owns(n))
+}
+
+// Keep the origin of a local snapshot even if a concurrent reload publishes a newer one.
+func (app *AppInstance) mutableEndpoint(n *etcdcli.EtcdDiscoveryNode, local bool) *connectors.Endpoint {
+	if n == nil {
 		return nil
 	}
 	t := &app.transport
@@ -188,14 +389,29 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 	} else {
 		cached = t.names[name]
 	}
-	// A versioned hit only needs the primary lookup. The watch maintains both indexes.
+	if app.IsClosing() {
+		// During shutdown a sender may reuse a connection, but cannot rename
+		// its destination or initiate a new one.
+		if cached == nil || !t.keys[cached].matches(id, name) || !cached.HasConnectionHandle() {
+			cached = nil
+		}
+		t.mu.RUnlock()
+		return cached
+	}
+	if self := t.self.Load(); self != nil && self.overlaps(id, name) {
+		t.mu.RUnlock()
+		if !self.matches(id, name) {
+			return nil
+		}
+		return app.currentSelfEndpoint(self)
+	}
 	if cached != nil && version != (etcdcli.EtcdDataVersion{}) &&
 		cached.HasAppliedDiscovery(n, name, version, app.GetBusInheritedLabelsHash()) {
 		t.mu.RUnlock()
 		return cached
 	}
-	if cached != nil && (id == 0 || t.keys[cached].name == name) {
-		// A local, unversioned node can change without a watch notification.
+	if cached != nil && !local && (id == 0 || t.keys[cached].name == name) {
+		// An unversioned node can change without a watch notification.
 		cached.StageDiscovery(n)
 		t.mu.RUnlock()
 		cached.FlushDiscovery()
@@ -207,20 +423,43 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 	// selection or update the same discovery object between the two locks.
 	t.mu.Lock()
 	id, name, _, active = n.GetRoutingKey()
-	if t.closed || !active {
+	if t.closed || !active || app.IsClosing() {
 		t.mu.Unlock()
 		return nil
 	}
-	cached, stale := t.stageCachedEndpoint(id, name, n)
-	if cached != nil {
-		t.mu.Unlock()
-		if stale != nil {
-			stale.Reset()
+	state := app.runtimeConfig()
+	own := endpointKey{state.id, state.name}
+	if own.overlaps(id, name) {
+		if !own.matches(id, name) {
+			t.mu.Unlock()
+			return nil
 		}
-		cached.FlushDiscovery()
-		return cached
+		local = true
 	}
-	cfg := app.runtimeConfig().pb
+	var stale *connectors.Endpoint
+	if local {
+		if self := t.self.Load(); self != nil {
+			t.mu.Unlock()
+			return app.currentSelfEndpoint(self)
+		}
+		// A publisher may have finished while we waited for the write lock.
+		s := t.local.current.Load()
+		if s == nil || s.listenVersion != t.bus.ListenVersion() {
+			t.mu.Unlock()
+			return app.mutableEndpoint(app.selfNode(), true)
+		}
+		n, id, name = s.node, s.discovery.Id, s.discovery.Name
+	} else {
+		cached, stale = t.stageCachedEndpoint(id, name, n)
+		if cached != nil {
+			t.mu.Unlock()
+			if stale != nil {
+				stale.Reset()
+			}
+			cached.FlushDiscovery()
+			return cached
+		}
+	}
 	var e *connectors.Endpoint
 	e = connectors.NewEndpoint(0, 0, 0, func(m Message, c connectors.Code) {
 		m.DirectSourceID = app.GetId()
@@ -229,28 +468,50 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 		app.dispatchTransport(connectors.BusEvent{Message: m, Result: c, Response: true})
 	}, t.waker)
 	e.SetOnUpdateDiscovery(t.bus.ReloadEndpointDiscovery)
+	e.SetOnConnect(app.connectEndpoint)
 	e.StageDiscovery(n)
-	gc := e.ReloadLimits(cfg)
+	gc := e.ReloadLimits(state.pb)
 	e.SetGCTimepoint(app.GetSysNow().Add(gc))
 	t.indexEndpoint(e, id, name)
+	if local {
+		t.self.Store(&localEndpoint{endpointKey: t.keys[e], ep: e, node: n})
+	}
 	t.mu.Unlock()
 	if stale != nil {
 		stale.Reset()
 	}
+	if local && !t.local.owns(n) {
+		// Publication may have raced the first t.self.Store and seen no binding.
+		app.refreshSelfEndpoint()
+	}
 	e.FlushDiscovery()
-	if (id == 0 || id == app.GetId()) && (name == "" || name == app.GetAppName()) {
+	return e
+}
+
+// connectEndpoint runs outside the endpoint and transport locks. FlushDiscovery
+// serializes the initial attempt with retries triggered by subsequent PUTs.
+func (app *AppInstance) connectEndpoint(e *connectors.Endpoint, n *etcdcli.EtcdDiscoveryNode) {
+	if app.IsClosing() {
+		return
+	}
+	t := &app.transport
+	id := e.GetID()
+	if target, _, _, active := n.GetRoutingKey(); !active || target != 0 && target != id {
+		return
+	}
+	if self := t.self.Load(); self != nil && self.ep == e {
 		h := connectors.NewConnectionHandle(&t.loop, id)
 		if code, accepted := t.loop.OnStartConnect(n, e, "loopback://"+app.GetAppName(), h); code == connectors.OK && accepted {
 			e.AddConnectionHandle(h)
 		}
-		return e
+		return
 	}
 	triedAtbus := false
 	for g := range n.IngressGateways {
-		if !connectors.MatchGateway(g, app.runtimeConfig().host, cfg.GetMetadata()) {
+		if !app.MatchGateway(g) {
 			continue
 		}
-		scheme, _, _ := strings.Cut(g.Address, ":")
+		scheme, _, _ := strings.Cut(g.GetAddress(), ":")
 		t.mu.RLock()
 		c := t.protocols[strings.ToLower(scheme)]
 		t.mu.RUnlock()
@@ -265,32 +526,62 @@ func (app *AppInstance) MutableEndpoint(n *etcdcli.EtcdDiscoveryNode) *connector
 			triedAtbus = true
 		}
 		h := connectors.NewConnectionHandle(c, id)
-		if code, accepted := c.OnStartConnect(n, e, g.Address, h); code == connectors.OK && accepted {
+		if code, accepted := c.OnStartConnect(n, e, g.GetAddress(), h); code == connectors.OK && accepted {
 			e.AddConnectionHandle(h)
 			break
 		}
 	}
-	return e
 }
 
 func (app *AppInstance) SendMessageToNode(n *etcdcli.EtcdDiscoveryNode, msg *Message) error {
 	if !app.IsInited() {
 		return connectors.NotInitialized
 	}
-	if n == nil {
+	if n == nil || msg == nil {
 		return connectors.InvalidParams
 	}
-	e := app.MutableEndpoint(n)
+	return app.sendMessageToNode(n, msg, app.transport.local.owns(n))
+}
+
+func (app *AppInstance) sendMessageToNode(n *etcdcli.EtcdDiscoveryNode, msg *Message, local bool) error {
+	e := app.mutableEndpoint(n, local)
 	if e == nil {
 		return connectors.NodeNotFound
 	}
-	return e.PushForwardMessage(msg, app.GetSysNow()).Err()
+	return app.sendToEndpoint(e, msg)
 }
 
 func (app *AppInstance) selfNode() *etcdcli.EtcdDiscoveryNode {
-	n := etcdcli.NewEtcdDiscoveryNode()
-	n.CopyFrom(app.PackDiscovery(), etcdcli.EtcdDataVersion{}, 0)
-	return n
+	return app.localDiscovery().node
+}
+
+// Run after releasing the configuration locks. Discovery callbacks can reenter the app.
+func (app *AppInstance) refreshSelfEndpoint(retired ...*connectors.Endpoint) {
+	for _, ep := range retired {
+		ep.Reset()
+	}
+	if self := app.transport.self.Load(); self != nil {
+		app.currentSelfEndpoint(self)
+	}
+}
+
+func (app *AppInstance) currentSelfEndpoint(self *localEndpoint) *connectors.Endpoint {
+	n := app.selfNode()
+	if n == self.node {
+		return self.ep
+	}
+	// A watch, removal or another reader may have replaced the binding while we packed.
+	t := &app.transport
+	t.mu.Lock()
+	if t.self.Load() != self || !t.local.owns(n) {
+		t.mu.Unlock()
+		return self.ep
+	}
+	self.ep.StageDiscovery(n)
+	t.self.Store(&localEndpoint{endpointKey: self.endpointKey, ep: self.ep, node: n})
+	t.mu.Unlock()
+	self.ep.FlushDiscovery()
+	return self.ep
 }
 
 func (app *AppInstance) SendMessage(id uint64, typ int32, data []byte) error {
@@ -305,10 +596,10 @@ func (app *AppInstance) SendMessageByIDWithOptions(id uint64, msg *Message) erro
 		return connectors.InvalidParams
 	}
 	if e := app.GetEndpointByID(id); e != nil {
-		return e.PushForwardMessage(msg, app.GetSysNow()).Err()
+		return app.sendToEndpoint(e, msg)
 	}
 	if id == app.GetId() {
-		return app.SendMessageToNode(app.selfNode(), msg)
+		return app.sendMessageToNode(app.selfNode(), msg, true)
 	}
 	if n := app.discovery.GetGlobalDiscoverySet().GetNodeByID(id); n != nil {
 		return app.SendMessageToNode(n, msg)
@@ -331,16 +622,23 @@ func (app *AppInstance) SendMessageByNameWithOptions(name string, msg *Message) 
 		return connectors.InvalidParams
 	}
 	if e := app.GetEndpointByName(name); e != nil {
-		return e.PushForwardMessage(msg, app.GetSysNow()).Err()
+		return app.sendToEndpoint(e, msg)
 	}
 	if name == app.GetAppName() {
-		return app.SendMessageToNode(app.selfNode(), msg)
+		return app.sendMessageToNode(app.selfNode(), msg, true)
 	}
 	n := app.discovery.GetGlobalDiscoverySet().GetNodeByName(name)
 	if n == nil {
 		return connectors.NodeNotFound
 	}
 	return app.SendMessageToNode(n, msg)
+}
+
+func (app *AppInstance) sendToEndpoint(e *connectors.Endpoint, msg *Message) error {
+	if app.IsClosing() && !e.HasConnectionHandle() {
+		return connectors.NodeNotFound
+	}
+	return e.PushForwardMessage(msg, app.GetSysNow()).Err()
 }
 
 func (app *AppInstance) dispatchTransport(e connectors.BusEvent) int32 {
@@ -452,6 +750,7 @@ func (app *AppInstance) closeTransport() {
 	t := &app.transport
 	t.mu.Lock()
 	t.closed = true
+	t.self.Store(nil)
 	endpoints, registered := t.keys, t.registered
 	t.registered = nil
 	t.protocols = nil
@@ -507,7 +806,7 @@ func (app *AppInstance) RemoveEndpoint(ep *connectors.Endpoint) {
 	ep.Reset()
 }
 
-// Handles are bound to the published bus ID, even if the discovery node changes in place.
+// Only remote peers may change indexes in place. Handles remain bound to the published bus ID.
 // The caller holds t.mu and must reset the stale endpoint after unlocking.
 func (t *appTransport) stageCachedEndpoint(id uint64, name string, n *etcdcli.EtcdDiscoveryNode) (cached, stale *connectors.Endpoint) {
 	if id == 0 {
@@ -531,6 +830,9 @@ func (t *appTransport) stageCachedEndpoint(id uint64, name string, n *etcdcli.Et
 }
 
 func (t *appTransport) indexEndpoint(ep *connectors.Endpoint, id uint64, name string) {
+	if id == 0 && name == "" {
+		return
+	}
 	key := endpointKey{id, name}
 	if old, ok := t.keys[ep]; ok {
 		if old == key {
@@ -548,6 +850,9 @@ func (t *appTransport) indexEndpoint(ep *connectors.Endpoint, id uint64, name st
 }
 
 func (t *appTransport) forgetEndpoint(ep *connectors.Endpoint) {
+	if self := t.self.Load(); self != nil && self.ep == ep {
+		t.self.Store(nil)
+	}
 	key := t.keys[ep]
 	if t.ids[key.id] == ep {
 		delete(t.ids, key.id)
@@ -570,5 +875,5 @@ func statefulPodIndex(podName string) int32 {
 }
 
 func (app *AppInstance) GetRuntimeStatefulPodIndex() int32 {
-	return statefulPodIndex(app.runtimeConfig().pb.GetMetadata().GetName())
+	return app.localDiscovery().discovery.Runtime.StatefulPodIndex
 }

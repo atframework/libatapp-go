@@ -206,7 +206,7 @@ func TestSetupCLIFlagsPidErrorReloadSinkAndGracefulStopContext(t *testing.T) {
 	require.Equal(t, "2.3.4.5", appBadPid.ConvertAppIdToString(appBadPid.GetId()))
 	require.Equal(t, uint64(0x09080706), appBadPid.ConvertAppIdByString("9.8.7.6"))
 
-	// 2. Custom log sink maker, SetArea survival across Reload, SIGTERM clearing --upgrade,
+	// 2. Custom log sink maker, area survival across Reload, SIGTERM clearing --upgrade,
 	//    WorkerPoolModule Spawn, and appContext staying alive during graceful Stop() until cleanup().
 	logCfgYAML := fmt.Sprintf("  log:\n    level: debug\n    category:\n      - name: default\n        index: 0\n        sink:\n          - type: custom_mem\n          - type: file\n            file: '%s'\n          - type: syslog\n            options: [perror]\n", filepath.ToSlash(filepath.Join(dir, "app.%N.log")))
 	cfgPath := filepath.Join(dir, "full.yaml")
@@ -231,13 +231,15 @@ func TestSetupCLIFlagsPidErrorReloadSinkAndGracefulStopContext(t *testing.T) {
 	require.GreaterOrEqual(t, customSinkCalled.Load(), int32(1))
 	require.True(t, app.IsCurrentUpgradeMode())
 
-	// Runtime SetArea & SetMetadataLabel must survive Reload() when absent from YAML.
-	app.SetArea(&pb.AtappArea{Region: "ap-east", District: "d1", ZoneId: 42})
-	app.SetMetadataLabel("tier", "canary")
+	// Runtime edits must survive Reload() when absent from YAML.
+	app.UpdateArea(func(a *pb.AtappArea) {
+		a.Region, a.District, a.ZoneId = "ap-east", "d1", 42
+	})
+	app.UpdateMetadata(func(m *pb.AtappMetadata) { m.Labels["tier"] = "canary" })
 	require.NoError(t, app.Reload())
 	require.Equal(t, uint64(42), app.GetArea().GetZoneId())
 	require.Equal(t, "ap-east", app.GetArea().GetRegion())
-	require.Equal(t, "canary", app.GetMetadata().GetLabels()["tier"])
+	require.Equal(t, "canary", testLabel(app.GetMetadata().GetLabels(), "tier"))
 
 	// WorkerPoolModule is mounted and functional through AppInstance.
 	wp := app.GetWorkerPoolModule()

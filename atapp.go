@@ -254,9 +254,19 @@ func appNameHash(name string) string {
 	return fmt.Sprintf("%016X%016X", h.Hi, h.Lo)
 }
 
-func (app *AppInstance) refreshRuntimeConfigAfterSetup() {
+func (app *AppInstance) refreshRuntimeConfigAfterSetup(before *atframe_protocol.AtappDiscovery) {
+	app.loadMu.Lock()
 	state := app.runtimeConfig()
 	cfg := app.config.ConfigPb
+	// Preserve setup edits to the loaded config unless the module published a
+	// replacement through UpdateMetadata or UpdateArea.
+	current := app.localDiscovery().discovery
+	if current.Metadata != before.Metadata {
+		cfg.Metadata = current.Metadata.Clone()
+	}
+	if current.Area != before.Area {
+		cfg.Area = current.Area.Clone()
+	}
 	id := app.config.IdCmd
 	if id == "" {
 		id = cfg.GetId()
@@ -274,7 +284,9 @@ func (app *AppInstance) refreshRuntimeConfigAfterSetup() {
 	state.hash = appNameHash(state.name)
 	app.config.AppName = state.name
 	app.config.HashCode = state.hash
-	app.liveConfig.Store(&state)
+	retired := app.publishRuntimeConfig(&state)
+	app.loadMu.Unlock()
+	app.refreshSelfEndpoint(retired...)
 }
 
 // 状态管理方法
@@ -510,6 +522,7 @@ func (app *AppInstance) Init(arguments []string) (initErr error) {
 		}
 		return fmt.Errorf("load config failed: %w", err)
 	}
+	beforeSetup := app.localDiscovery().discovery
 	if err := app.prereloadModules(app.appContext); err != nil {
 		return fmt.Errorf("module prereload failed: %w", err)
 	}
@@ -538,7 +551,7 @@ func (app *AppInstance) Init(arguments []string) (initErr error) {
 			return fmt.Errorf("module setup failed: %w", err)
 		}
 	}
-	app.refreshRuntimeConfigAfterSetup()
+	app.refreshRuntimeConfigAfterSetup(beforeSetup)
 
 	initTimeout := app.config.ConfigPb.GetTimer().GetInitializeTimeout().AsDuration()
 	if initTimeout <= 0 {
@@ -1034,14 +1047,42 @@ func (app *AppInstance) GetTypeName() string     { return app.runtimeConfig().pb
 func (app *AppInstance) GetAppName() string      { return app.runtimeConfig().name }
 func (app *AppInstance) GetAppIdentity() string  { return app.runtimeConfig().pb.GetIdentity() }
 func (app *AppInstance) GetHashCode() string     { return app.runtimeConfig().hash }
-func (app *AppInstance) GetAppVersion() string   { return app.config.AppVersion }
 func (app *AppInstance) GetBuildVersion() string { return app.config.BuildVersion }
-func (app *AppInstance) SetAppVersion(version string) {
-	app.config.AppVersion = version
+
+func (app *AppInstance) GetAppVersion() string {
+	if s := app.transport.local.current.Load(); s != nil {
+		return s.discovery.Version
+	}
+	app.transport.local.mu.Lock()
+	defer app.transport.local.mu.Unlock()
+	return app.config.AppVersion
 }
+
+func (app *AppInstance) SetAppVersion(version string) {
+	c := &app.transport.local
+	c.mu.Lock()
+	if app.config.AppVersion == version {
+		c.mu.Unlock()
+		return
+	}
+	app.config.AppVersion = version
+	if s := c.current.Load(); s != nil {
+		c.publish(app.buildLocalDiscovery(app.runtimeConfig(), s))
+	}
+	c.mu.Unlock()
+	if app.discovery != nil {
+		app.discovery.SetMaybeUpdateKeepaliveDiscoveryValue()
+		app.discovery.SetMaybeUpdateKeepaliveTopologyValue()
+	}
+	app.refreshSelfEndpoint()
+}
+
 func (app *AppInstance) SetBuildVersion(version string) {
 	app.config.BuildVersion = version
 }
+
+// GetConfig exposes the loaded configuration. Treat it as read-only after setup.
+// Use GetMetadata and GetArea for runtime discovery values.
 func (app *AppInstance) GetConfig() *AppConfig { return &app.config }
 func (app *AppInstance) GetConfigFile() string { return app.config.ConfigFile }
 
@@ -1213,8 +1254,14 @@ func hasExplicitMetadataConfig(originData interface{}, configurePrefixPath, load
 func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string,
 	loadEnvironemntPrefix string, existedKeys *ConfigExistedIndex,
 ) (err error) {
+	var retired []*connectors.Endpoint
 	app.loadMu.Lock()
-	defer app.loadMu.Unlock()
+	defer func() {
+		app.loadMu.Unlock()
+		if err == nil {
+			app.refreshSelfEndpoint(retired...)
+		}
+	}()
 	err = app.LoadOriginConfigData(configFile)
 	if err != nil {
 		return
@@ -1233,9 +1280,6 @@ func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string
 	explicitMetadata := hasExplicitMetadataConfig(app.config.ConfigOriginData, configurePrefixPath, loadEnvironemntPrefix)
 	explicitArea := hasExplicitConfigSection(app.config.ConfigOriginData, configurePrefixPath, loadEnvironemntPrefix, "area", "_AREA_")
 	previous := app.config.ConfigPb
-	previousRuntime := app.runtimeConfig().pb
-	previousMetadata := previousRuntime.GetMetadata()
-	previousArea := previousRuntime.GetArea()
 	mask := configPb.GetIdMask()
 	if app.config.IdMaskCmd != "" {
 		mask = app.config.IdMaskCmd
@@ -1289,14 +1333,6 @@ func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string
 		input := fmt.Sprintf("%s\n%s\nid: %d\nname: %s\nhostname: %s\n", exe, conf, id, name, configPb.Hostname)
 		configPb.Identity = fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
 	}
-	// Match C++ metadata/area semantics: runtime setters survive reload unless the new
-	// configuration explicitly contains an atapp.metadata / atapp.area message.
-	if !explicitMetadata && previousMetadata != nil {
-		configPb.Metadata = previousMetadata.Clone()
-	}
-	if !explicitArea && previousArea != nil {
-		configPb.Area = previousArea.Clone()
-	}
 	hash := appNameHash(name)
 	// 日志配置单独处理
 	configLog := &atframe_protocol.AtappLog{}
@@ -1314,6 +1350,18 @@ func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string
 	if err != nil {
 		app.GetDefaultLogger().LogError("Load log config failed", "error", err)
 	} else {
+		// Runtime edits and reload share loadMu. Only explicit sections override
+		// the most recent published values.
+		metadata, area := previous.GetMetadata(), previous.GetArea()
+		if s := app.transport.local.current.Load(); s != nil {
+			metadata, area = s.discovery.Metadata, s.discovery.Area
+		}
+		if !explicitMetadata && metadata != nil {
+			configPb.Metadata = metadata.Clone()
+		}
+		if !explicitArea && area != nil {
+			configPb.Area = area.Clone()
+		}
 		app.config.ConfigLog = configLog
 		app.config.AppName = name
 		app.config.HashCode = hash
@@ -1325,7 +1373,7 @@ func (app *AppInstance) LoadConfig(configFile string, configurePrefixPath string
 			labelHash := xxh3.HashStringSeed(label, etcdcli.HashSeed)
 			inheritedHash ^= labelHash + 0x9e3779b97f4a7c15 + (inheritedHash << 6) + (inheritedHash >> 2)
 		}
-		app.liveConfig.Store(&runtimeConfig{pb: configPb, id: id, name: name, hash: hash, host: host, inheritedLabelsHash: inheritedHash})
+		retired = app.publishRuntimeConfig(&runtimeConfig{pb: configPb, id: id, name: name, hash: hash, host: host, inheritedLabelsHash: inheritedHash})
 	}
 
 	return

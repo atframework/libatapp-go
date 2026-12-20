@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/stretchr/testify/require"
 	"io"
 	"net"
 	"net/http"
@@ -17,7 +16,8 @@ import (
 	"time"
 
 	"github.com/atframework/libatapp-go/connectors"
-	"google.golang.org/protobuf/proto"
+	pb "github.com/atframework/libatapp-go/protocol/atframe"
+	"github.com/stretchr/testify/require"
 )
 
 func freeLoopback(t *testing.T) string {
@@ -142,7 +142,7 @@ func TestLiveEtcdDiscovery(t *testing.T) {
 		}
 	}
 	pump(func() bool {
-		return a.discovery.GetGlobalDiscovery().GetNodeByName("beta") != nil && b.discovery.GetGlobalDiscovery().GetNodeByID(301) != nil && a.discovery.GetTopology(302) != nil
+		return a.discovery.GetGlobalDiscovery().GetNodeByName("beta") != nil && b.discovery.GetGlobalDiscovery().GetNodeByID(301) != nil && !a.discovery.GetTopology(302).IsNil()
 	})
 	cluster := a.discovery.GetClusterContext().GetEtcdCluster()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -162,18 +162,22 @@ func TestLiveEtcdDiscovery(t *testing.T) {
 		t.Fatal(pub, err)
 	}
 	previous := b.GetDiscoveryNodeByID(a.GetId())
-	a.SetMetadataName("parity-pod-12")
-	a.SetMetadataLabel("generation", "two")
+	a.UpdateMetadata(func(m *pb.AtappMetadata) {
+		m.Name = "parity-pod-12"
+		m.Labels["generation"] = "two"
+	})
 	if a.GetRuntimeStatefulPodIndex() != 12 {
 		t.Fatal("stale pod index")
 	}
-	pump(func() bool { return previous.GetDiscoveryInfo().GetMetadata().GetLabels()["generation"] == "two" })
+	pump(func() bool {
+		return testLabel(previous.GetDiscoveryInfo().GetMetadata().GetLabels(), "generation") == "two"
+	})
 	if node := b.GetDiscoveryNodeByID(a.GetId()); node != previous || node.GetDiscoveryInfo().GetRuntime().GetStatefulPodIndex() != 12 {
 		t.Fatal("remote metadata identity or pod index")
 	}
-	gotMeta := a.GetMetadata()
+	gotMeta := a.GetMetadata().ToMessage()
 	gotMeta.Labels["generation"] = "caller"
-	if a.GetMetadata().GetLabels()["generation"] != "two" {
+	if testLabel(a.GetMetadata().GetLabels(), "generation") != "two" {
 		t.Fatal("mutable config escaped")
 	}
 	var got []string
@@ -213,7 +217,7 @@ func TestLiveEtcdDiscovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		packed := other.PackDiscovery()
-		if n.Name != "cpp" || len(n.Identity) == 0 || n.Id != packed.Id || n.TypeId != packed.TypeId || n.TypeName != packed.TypeName || n.HashCode != packed.HashCode || !proto.Equal(n.Metadata, packed.Metadata) {
+		if n.GetName() != "cpp" || len(n.GetIdentity()) == 0 || n.GetId() != packed.GetId() || n.GetTypeId() != packed.GetTypeId() || n.GetTypeName() != packed.GetTypeName() || n.GetHashCode() != packed.GetHashCode() || !n.GetMetadata().Equal(packed.GetMetadata()) {
 			t.Fatalf("shared configuration mismatch: C++ %v, Go %v", n, packed)
 		}
 		// Ask the running C++ peer for its own discovery view over its command channel.
@@ -273,9 +277,9 @@ func TestLiveEtcdDiscovery(t *testing.T) {
 		}
 	})
 	// Exercise both directions across a passive downstream and a transitive upstream.
-	child := start(304, "child", a.PackDiscovery().GetListen()[0])
+	child := start(304, "child", a.PackDiscovery().GetListen().At(0))
 	pump(func() bool { return a.discovery.GetTopology(304).GetUpstreamId() == a.GetId() })
-	leaf := start(305, "leaf", child.PackDiscovery().GetListen()[0])
+	leaf := start(305, "leaf", child.PackDiscovery().GetListen().At(0))
 	pump(func() bool {
 		return a.discovery.GetTopology(305).GetUpstreamId() == child.GetId() &&
 			leaf.discovery.GetTopology(304).GetUpstreamId() == a.GetId() &&
@@ -296,7 +300,7 @@ func TestLiveEtcdDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	pump(func() bool { return messages[301] == "downstream" && messages[305] == "upstream" })
-	sibling := start(306, "sibling", child.PackDiscovery().GetListen()[0])
+	sibling := start(306, "sibling", child.PackDiscovery().GetListen().At(0))
 	pump(func() bool {
 		return a.GetTopologyPeer(306) != nil && a.GetDiscoveryNodeByID(306) != nil && a.discovery.GetTopology(306).GetUpstreamId() == 304
 	})

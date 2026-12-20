@@ -57,11 +57,18 @@ func TestSnapshotOwnershipAndTopologyRevision(t *testing.T) {
 	next.UpstreamId = 2
 	m.applyTopology(1, etcdcli.WatchPut, next, ver(4))
 	m.applyTopology(2, etcdcli.WatchPut, next, ver(9))
-	if m.GetTopology(3).UpstreamId != 1 {
+	if m.GetTopology(3).GetUpstreamId() != 1 {
 		t.Fatal("accepted stale or foreign topology")
 	}
+	old := m.GetTopology(3)
 	m.applyTopology(1, etcdcli.WatchPut, next, ver(6))
-	if m.GetTopology(3).UpstreamId != 2 {
+	if old.GetUpstreamId() != 1 {
+		t.Fatal("topology update changed an earlier view")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { m.GetTopology(3) }); allocs != 0 {
+		t.Fatalf("topology lookup allocated %v times", allocs)
+	}
+	if m.GetTopology(3).GetUpstreamId() != 2 {
 		t.Fatal("missed newer topology")
 	}
 }
@@ -85,11 +92,13 @@ func newModuleTestOwner(etcd *pb.AtappEtcd) *moduleTestOwner {
 func (o *moduleTestOwner) GetConfig() *types.AppConfig { return o.config }
 func (o *moduleTestOwner) GetId() uint64               { return o.discovery.GetId() }
 func (o *moduleTestOwner) GetAppName() string          { return o.discovery.GetName() }
-func (o *moduleTestOwner) PackDiscovery() *pb.AtappDiscovery {
+func (o *moduleTestOwner) PackDiscovery() pb.Readonly_AtappDiscovery {
 	o.packDiscoveryCalls++
-	return o.discovery.Clone()
+	return o.discovery.ToReadonly()
 }
-func (o *moduleTestOwner) PackTopology() *pb.AtappTopologyInfo { return o.topology.Clone() }
+func (o *moduleTestOwner) PackTopology() pb.Readonly_AtappTopologyInfo {
+	return o.topology.ToReadonly()
+}
 
 func moduleTestEtcdConfig(host string, keepalive, watcher bool) *pb.AtappEtcd {
 	return &pb.AtappEtcd{
@@ -250,7 +259,7 @@ func TestTopologySnapshotDeleteKeepsStoredVersion(t *testing.T) {
 
 	m.apply(watchFrame{source: c, dir: "topology", streamID: 1, data: etcdcli.WatchResponse{Snapshot: true}})
 
-	if m.GetTopology(7) != nil || len(events) != 1 || events[0].Type != etcdcli.WatchDelete {
+	if !m.GetTopology(7).IsNil() || len(events) != 1 || events[0].Type != etcdcli.WatchDelete {
 		t.Fatalf("snapshot did not delete the stale topology: %+v", events)
 	}
 	if events[0].Version != version || events[0].Info.GetName() != "old" || events[0].Info.GetUpstreamId() != 5 {
@@ -357,7 +366,7 @@ func TestWaitForKeepalivesRejectsNilActor(t *testing.T) {
 
 func TestAddKeepaliveActorPacksEmptyValue(t *testing.T) {
 	owner := newModuleTestOwner(nil)
-	expected, err := encodeRecord(owner.discovery)
+	expected, err := encodeRecord(owner.discovery.AsReadonly())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -53,7 +53,7 @@ func TestCppRoutingVectors(t *testing.T) {
 			n := set.LowerBoundNodeHashByConsistentHash(out, key, rule, SearchMode(mode))
 			sum := sha256.New()
 			for _, v := range out[:n] {
-				_, _ = fmt.Fprintf(sum, "%d %016x %016x\n", v.Node.GetDiscoveryInfo().Id, v.HashCode[0], v.HashCode[1])
+				_, _ = fmt.Fprintf(sum, "%d %016x %016x\n", v.Node.GetDiscoveryInfo().GetId(), v.HashCode[0], v.HashCode[1])
 			}
 			if got := fmt.Sprintf("%x", sum.Sum(nil)); got != want {
 				t.Errorf("rule %d mode %d: %d points returned %s, want %s", i, mode, n, got, want)
@@ -79,11 +79,11 @@ func TestDiscoverySortedBoundsRespectPodOrder(t *testing.T) {
 		nodes := set.GetSortedNodes(filter)
 		for i, n := range nodes {
 			info := n.GetDiscoveryInfo()
-			for _, name := range []string{"", info.Name} {
-				lo := set.LowerBoundSortedNodes(info.Id, name, filter)
-				hi := set.UpperBoundSortedNodes(info.Id, name, filter)
+			for _, name := range []string{"", info.GetName()} {
+				lo := set.LowerBoundSortedNodes(info.GetId(), name, filter)
+				hi := set.UpperBoundSortedNodes(info.GetId(), name, filter)
 				if lo != i || hi != i+1 {
-					t.Errorf("ID %d name %q: got [%d,%d), want [%d,%d)", info.Id, name, lo, hi, i, i+1)
+					t.Errorf("ID %d name %q: got [%d,%d), want [%d,%d)", info.GetId(), name, lo, hi, i, i+1)
 				}
 			}
 		}
@@ -144,4 +144,35 @@ func FuzzConsistentHashSelection(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestReadonlyIngressGateways(t *testing.T) {
+	node := NewEtcdDiscoveryNode()
+	if !node.NextIngressGateway().IsNil() {
+		t.Fatal("unexpected gateway on empty node")
+	}
+	node.CopyFrom(&pb.AtappDiscovery{
+		Listen:   []string{"a", "b"},
+		Metadata: &pb.AtappMetadata{Scope: "local", NamespaceName: "test"},
+	}, EtcdDataVersion{}, 1)
+	first := node.NextIngressGateway()
+	if first.GetAddress() != "a" || first.GetMatchScope() != "local" || first.GetMatchNamespaces().At(0) != "test" {
+		t.Fatal("missing fallback gateway fields")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		for gateway := range node.IngressGateways {
+			if gateway.GetAddress() == "" {
+				t.Fatal("empty gateway")
+			}
+		}
+	}); allocs != 0 {
+		t.Fatalf("ingress iteration allocated %v times", allocs)
+	}
+	if node.NextIngressGateway().GetAddress() != "b" || node.NextIngressGateway() != first {
+		t.Fatal("iteration disturbed the cursor or recreated a gateway")
+	}
+	node.CopyFrom(&pb.AtappDiscovery{Gateways: []*pb.AtappGateway{{Address: "c"}}}, EtcdDataVersion{}, 1)
+	if node.NextIngressGateway() != node.GetDiscoveryInfo().GetGateways().At(0) || first.GetAddress() != "a" {
+		t.Fatal("gateway views do not match their discovery revisions")
+	}
 }

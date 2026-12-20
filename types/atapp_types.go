@@ -112,8 +112,13 @@ type AppImpl interface {
 	SetAppVersion(version string)
 	SetBuildVersion(version string)
 	GetConfigFile() string
-	GetMetadata() *atframe_protocol.AtappMetadata
-	GetArea() *atframe_protocol.AtappArea
+	// GetMetadata and GetArea return zero-copy views of the current snapshot.
+	GetMetadata() atframe_protocol.Readonly_AtappMetadata
+	GetArea() atframe_protocol.Readonly_AtappArea
+	// Updates serialize with reload. Callbacks may read snapshots but must not
+	// call UpdateMetadata, UpdateArea or reload the configuration.
+	UpdateMetadata(func(*atframe_protocol.AtappMetadata))
+	UpdateArea(func(*atframe_protocol.AtappArea))
 	GetRuntimeStatefulPodIndex() int32
 	IsCurrentUpgradeMode() bool
 
@@ -132,8 +137,10 @@ type AppImpl interface {
 	SendMessageByName(targetName string, msgType int32, data []byte) error
 	SendMessageByIDWithOptions(targetId uint64, msg *Message) error
 	SendMessageByNameWithOptions(targetName string, msg *Message) error
-	PackDiscovery() *atframe_protocol.AtappDiscovery
-	PackTopology() *atframe_protocol.AtappTopologyInfo
+	// PackDiscovery returns a read-only snapshot. Use ToMessage for an editable copy.
+	PackDiscovery() atframe_protocol.Readonly_AtappDiscovery
+	// PackTopology returns a read-only snapshot. Use ToMessage for an editable copy.
+	PackTopology() atframe_protocol.Readonly_AtappTopologyInfo
 
 	// 事件相关
 	SetEventHandler(eventType string, handler EventHandler)
@@ -143,15 +150,8 @@ type AppImpl interface {
 	PushAction(callback func(action *AppActionData) error, message_data []byte, private_data interface{}) error
 
 	// 配置相关
+	// GetConfig exposes the loaded configuration. Treat it as read-only after setup.
 	GetConfig() *AppConfig
-	SetAPIVersion(value string)
-	SetKind(value string)
-	SetGroup(value string)
-	SetMetadataScope(value string)
-	SetMetadataName(value string)
-	SetMetadataNamespaceName(value string)
-	SetMetadataLabel(key, value string)
-	SetArea(area *atframe_protocol.AtappArea)
 	LoadConfig(configFile string, configurePrefixPath string, loadEnvironemntPrefix string, existedKeys *ConfigExistedIndex) error
 	LoadConfigByPath(target proto.Message,
 		configurePrefixPath string, loadEnvironemntPrefix string,

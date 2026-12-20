@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,13 +18,12 @@ import (
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
 	types "github.com/atframework/libatapp-go/types"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 )
 
 type DiscoveryOwner interface {
 	types.AppImpl
-	PackDiscovery() *pb.AtappDiscovery
-	PackTopology() *pb.AtappTopologyInfo
+	PackDiscovery() pb.Readonly_AtappDiscovery
+	PackTopology() pb.Readonly_AtappTopologyInfo
 }
 type ClusterContext struct {
 	closeLogger    func()
@@ -62,8 +60,8 @@ type ServiceDiscoveryModule struct {
 	disabled      atomic.Bool
 	refresh       atomic.Uint32
 	ticking       atomic.Bool
-	lastTopology  atomic.Pointer[pb.AtappTopologyInfo]
-	lastDiscovery atomic.Pointer[pb.AtappDiscovery]
+	lastTopology  atomic.Pointer[pb.Readonly_AtappTopologyInfo]
+	lastDiscovery atomic.Pointer[pb.Readonly_AtappDiscovery]
 	types.AppModuleBase
 	owner        DiscoveryOwner
 	mu           sync.RWMutex
@@ -117,19 +115,17 @@ func (m *ServiceDiscoveryModule) SetOnTopologyEvent(fn func(etcdcli.EtcdWatchEve
 	m.mu.Unlock()
 }
 
-func (m *ServiceDiscoveryModule) GetTopology(id uint64) *pb.AtappTopologyInfo {
+func (m *ServiceDiscoveryModule) GetTopology(id uint64) pb.Readonly_AtappTopologyInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	info := m.topology[id].Info
-	if info == nil {
-		return nil
-	}
-	return info.Clone()
+	return m.topology[id].Info.AsReadonly()
 }
 
-func encodeRecord(msg proto.Message) (string, error) {
+func encodeRecord(msg interface {
+	MarshalProtoJSON(protojson.MarshalOptions) ([]byte, error)
+}) (string, error) {
 	// C++ uses proto field names and JSON numbers for integers within the exact JavaScript range.
-	raw, err := (protojson.MarshalOptions{UseProtoNames: true, UseEnumNumbers: true}).Marshal(msg)
+	raw, err := msg.MarshalProtoJSON(protojson.MarshalOptions{UseProtoNames: true, UseEnumNumbers: true})
 	if err != nil {
 		return "", err
 	}
@@ -284,16 +280,30 @@ func (m *ServiceDiscoveryModule) Reload() error {
 	return m.updateValues(refreshTopology | refreshDiscovery)
 }
 
-func sameTopology(a, b *pb.AtappTopologyInfo) bool {
-	return a.GetId() == b.GetId() && a.GetName() == b.GetName() && a.GetUpstreamId() == b.GetUpstreamId() &&
-		maps.Equal(a.GetData().GetLabel(), b.GetData().GetLabel())
+func sameTopology(a, b pb.Readonly_AtappTopologyInfo) bool {
+	if a == b {
+		return true
+	}
+	if a.GetId() != b.GetId() || a.GetName() != b.GetName() || a.GetUpstreamId() != b.GetUpstreamId() || a.GetVersion() != b.GetVersion() {
+		return false
+	}
+	x, y := a.GetData().GetLabel(), b.GetData().GetLabel()
+	if x.Len() != y.Len() {
+		return false
+	}
+	for k, v := range x.All() {
+		if other, ok := y.Get(k); !ok || v != other {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *ServiceDiscoveryModule) packValues(refresh uint32, initial bool) (values [3]string, err error) {
-	var topology *pb.AtappTopologyInfo
+	var topology pb.Readonly_AtappTopologyInfo
 	if refresh&refreshTopology != 0 {
 		topology = m.owner.PackTopology()
-		if last := m.lastTopology.Load(); initial || last == nil || !sameTopology(last, topology) {
+		if last := m.lastTopology.Load(); initial || last == nil || !sameTopology(*last, topology) {
 			values[0], err = encodeRecord(topology)
 			if err != nil {
 				return values, err
@@ -303,19 +313,19 @@ func (m *ServiceDiscoveryModule) packValues(refresh uint32, initial bool) (value
 	if refresh&(refreshDiscovery|refreshArea|refreshMetadata) != 0 {
 		discovery := m.owner.PackDiscovery()
 		last := m.lastDiscovery.Load()
-		if refresh&refreshDiscovery != 0 ||
-			refresh&refreshArea != 0 && !proto.Equal(discovery.GetArea(), last.GetArea()) ||
-			refresh&refreshMetadata != 0 && !proto.Equal(discovery.GetMetadata(), last.GetMetadata()) {
+		if refresh&refreshDiscovery != 0 || last == nil ||
+			refresh&refreshArea != 0 && !discovery.GetArea().Equal(last.GetArea()) ||
+			refresh&refreshMetadata != 0 && !discovery.GetMetadata().Equal(last.GetMetadata()) {
 			values[1], err = encodeRecord(discovery)
 			if err != nil {
 				return values, err
 			}
 			values[2] = values[1]
-			m.lastDiscovery.Store(discovery)
+			m.lastDiscovery.Store(new(discovery))
 		}
 	}
 	if values[0] != "" {
-		m.lastTopology.Store(topology)
+		m.lastTopology.Store(new(topology))
 	}
 	return values, nil
 }
@@ -561,7 +571,7 @@ func (m *ServiceDiscoveryModule) apply(f watchFrame) {
 		}
 	}
 	for n := range oldNodes {
-		m.applyNode(f.source.id, etcdcli.WatchDelete, n.GetDiscoveryInfo(), n.GetVersion(), n, n)
+		m.applyNode(f.source.id, etcdcli.WatchDelete, n.GetDiscoveryInfo().ToMessage(), n.GetVersion(), n, n)
 	}
 	for id, version := range oldTopology {
 		m.applyTopology(f.source.id, etcdcli.WatchDelete, &pb.AtappTopologyInfo{Id: id}, version)
@@ -597,7 +607,17 @@ func (m *ServiceDiscoveryModule) applyNode(origin uint64, t etcdcli.EtcdWatchEve
 			m.nodes.ApplyWatchUpdate(nil, info, v, origin)
 			// The original DELETE key can match two endpoints even though observers receive one cached node.
 			if app, ok := m.owner.(interface{ RemoveEndpoints(uint64, string) }); ok {
-				app.RemoveEndpoints(info.Id, info.Name)
+				// A lease ending does not invalidate the local loopback connection.
+				id, name := info.Id, info.Name
+				if id == m.owner.GetId() {
+					id = 0
+				}
+				if name == m.owner.GetAppName() {
+					name = ""
+				}
+				if id != 0 || name != "" {
+					app.RemoveEndpoints(id, name)
+				}
 			} else if app, ok := m.owner.(interface {
 				RemoveEndpointByID(uint64)
 				RemoveEndpointByName(string)
@@ -616,13 +636,13 @@ func (m *ServiceDiscoveryModule) applyNode(origin uint64, t etcdcli.EtcdWatchEve
 	var node *etcdcli.EtcdDiscoveryNode
 	if byID == byName {
 		node = byID
-		if node != nil && proto.Equal(node.GetDiscoveryInfo(), info) {
+		if node != nil && node.GetDiscoveryInfo().Equal(info.AsReadonly()) {
 			node.UpdateVersion(v, true)
 			return
 		}
 	} else if (byID != nil || info.Id == 0) && (byName != nil || info.Name == "") {
 		for _, n := range []*etcdcli.EtcdDiscoveryNode{byID, byName} {
-			if n != nil && n.GetContextAddr() == origin && !proto.Equal(n.GetDiscoveryInfo(), info) {
+			if n != nil && n.GetContextAddr() == origin && !n.GetDiscoveryInfo().Equal(info.AsReadonly()) {
 				node = n
 				break
 			}
@@ -674,7 +694,7 @@ func (m *ServiceDiscoveryModule) applyTopology(origin uint64, t etcdcli.EtcdWatc
 				return
 			}
 			old.Version = next
-			if sameTopology(old.Info, info) {
+			if sameTopology(old.Info.AsReadonly(), info.AsReadonly()) {
 				m.topology[info.Id] = old
 				m.mu.Unlock()
 				return

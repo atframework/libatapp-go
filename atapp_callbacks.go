@@ -3,7 +3,6 @@ package libatapp
 import (
 	"github.com/atframework/libatapp-go/connectors"
 	"github.com/atframework/libatapp-go/modules"
-	pb "github.com/atframework/libatapp-go/protocol/atframe"
 	libatapp_types "github.com/atframework/libatapp-go/types"
 	bus "github.com/atframework/libatbus-go"
 	bt "github.com/atframework/libatbus-go/types"
@@ -151,30 +150,6 @@ func (app *AppInstance) ConvertAppIdByString(idIn string) uint64 {
 func (app *AppInstance) ConvertAppIdToString(idIn uint64, hex ...bool) string {
 	useHex := len(hex) > 0 && hex[0]
 	return ConvertAppIdToString(idIn, SplitIdsByString(app.effectiveIDMask()), useHex)
-}
-
-func (app *AppInstance) MutableMetadata() *pb.AtappMetadata {
-	if app.config.ConfigPb == nil {
-		app.config.ConfigPb = &pb.AtappConfigure{}
-	}
-	meta := app.config.ConfigPb.MutableMetadata()
-	if live := app.liveConfig.Load(); live != nil && live.pb != nil && live.pb != app.config.ConfigPb {
-		meta = live.pb.MutableMetadata()
-	}
-	app.discovery.SetMaybeUpdateKeepaliveDiscoveryMetadata()
-	return meta
-}
-
-func (app *AppInstance) MutableArea() *pb.AtappArea {
-	if app.config.ConfigPb == nil {
-		app.config.ConfigPb = &pb.AtappConfigure{}
-	}
-	area := app.config.ConfigPb.MutableArea()
-	if live := app.liveConfig.Load(); live != nil && live.pb != nil && live.pb != app.config.ConfigPb {
-		area = live.pb.MutableArea()
-	}
-	app.discovery.SetMaybeUpdateKeepaliveDiscoveryArea()
-	return area
 }
 
 // RunNoblock pumps non-blocking transport, custom timer, signal, and tick events without sleeping.

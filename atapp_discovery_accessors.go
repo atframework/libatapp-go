@@ -1,9 +1,9 @@
 package libatapp
 
 import (
-	log "github.com/atframework/atframe-utils-go/log"
 	"strings"
 
+	log "github.com/atframework/atframe-utils-go/log"
 	"github.com/atframework/libatapp-go/connectors"
 	"github.com/atframework/libatapp-go/etcdcli"
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
@@ -67,80 +67,86 @@ func (app *AppInstance) GetAddressType(addr string) connectors.AddressType {
 	return c.GetAddressType(addr)
 }
 
-func (app *AppInstance) GetMetadata() *pb.AtappMetadata {
-	return app.runtimeConfig().pb.GetMetadata().Clone()
+// GetMetadata returns a zero-copy view of the current snapshot.
+func (app *AppInstance) GetMetadata() pb.Readonly_AtappMetadata {
+	return app.PackDiscovery().GetMetadata()
 }
-func (app *AppInstance) GetArea() *pb.AtappArea { return app.runtimeConfig().pb.GetArea().Clone() }
 
-// Runtime changes update the published discovery value while retaining the loaded configuration.
-func (app *AppInstance) changeDiscoveryConfig(fn func(*pb.AtappConfigure) bool) {
-	for {
-		prev := app.liveConfig.Load()
-		var next runtimeConfig
-		if prev != nil {
-			next = *prev
-		} else {
-			next = app.runtimeConfig()
-		}
-		next.pb = next.pb.Clone()
-		if !fn(next.pb) {
-			return
-		}
-		if app.liveConfig.CompareAndSwap(prev, &next) {
-			app.discovery.SetMaybeUpdateKeepaliveDiscoveryValue()
-			return
-		}
+// GetArea returns a zero-copy view of the current snapshot.
+func (app *AppInstance) GetArea() pb.Readonly_AtappArea {
+	return app.PackDiscovery().GetArea()
+}
+
+// UpdateMetadata edits a private copy with an initialized Labels map. The callback
+// may read snapshots but must not call UpdateMetadata, UpdateArea or reload.
+func (app *AppInstance) UpdateMetadata(edit func(*pb.AtappMetadata)) {
+	if edit != nil {
+		app.updateDiscovery(edit, nil)
 	}
 }
-func (app *AppInstance) changeMetadata(fn func(*pb.AtappMetadata)) {
-	app.changeDiscoveryConfig(func(cfg *pb.AtappConfigure) bool {
-		before := cfg.GetMetadata()
-		m := before.Clone()
-		fn(m)
-		cfg.Metadata = m
-		return !proto.Equal(before, m)
-	})
-}
-func (app *AppInstance) SetAPIVersion(v string) {
-	app.changeMetadata(func(m *pb.AtappMetadata) { m.ApiVersion = v })
-}
-func (app *AppInstance) SetKind(v string) {
-	app.changeMetadata(func(m *pb.AtappMetadata) { m.Kind = v })
-}
-func (app *AppInstance) SetGroup(v string) {
-	app.changeMetadata(func(m *pb.AtappMetadata) { m.Group = v })
-}
-func (app *AppInstance) SetMetadataScope(v string) {
-	app.changeMetadata(func(m *pb.AtappMetadata) { m.Scope = v })
-}
-func (app *AppInstance) SetMetadataName(v string) {
-	app.changeMetadata(func(m *pb.AtappMetadata) { m.Name = v })
-}
-func (app *AppInstance) SetMetadataNamespaceName(v string) {
-	app.changeMetadata(func(m *pb.AtappMetadata) { m.NamespaceName = v })
-}
-func (app *AppInstance) SetMetadataLabel(k, v string) {
-	if k != "" {
-		app.changeMetadata(func(m *pb.AtappMetadata) {
-			if m.Labels == nil {
-				m.Labels = map[string]string{}
-			}
-			m.Labels[k] = v
-		})
+
+// UpdateArea edits a private copy. The callback has the same restrictions as UpdateMetadata.
+func (app *AppInstance) UpdateArea(edit func(*pb.AtappArea)) {
+	if edit != nil {
+		app.updateDiscovery(nil, edit)
 	}
 }
-func (app *AppInstance) SetArea(area *pb.AtappArea) {
-	app.changeDiscoveryConfig(func(cfg *pb.AtappConfigure) bool {
-		if proto.Equal(cfg.Area, area) {
-			return false
+
+func (app *AppInstance) updateDiscovery(editMetadata func(*pb.AtappMetadata), editArea func(*pb.AtappArea)) {
+	// Serialize the entire read-modify-write with reload. Readers and the bus
+	// can still use the published snapshot while the callback runs.
+	app.loadMu.Lock()
+	changed := false
+	defer func() {
+		app.loadMu.Unlock()
+		if changed {
+			app.refreshSelfEndpoint()
 		}
+	}()
+
+	old := app.localDiscovery().discovery
+	metadata, area, runtime := old.Metadata, old.Area, old.Runtime
+	if editMetadata != nil {
+		draft := metadata.Clone()
+		draft.MutableLabels()
+		editMetadata(draft)
+		if proto.Equal(metadata, draft) {
+			return
+		}
+		// Callers may retain the draft or assign their own map to Labels.
+		metadata = draft.Clone()
+		if metadata.Name != old.Metadata.Name {
+			runtime = &pb.AtappDiscoveryRuntime{StatefulPodIndex: statefulPodIndex(metadata.Name)}
+		}
+	} else {
 		if area == nil {
-			cfg.Area = nil
-		} else {
-			cfg.Area = area.Clone()
+			area = &pb.AtappArea{}
 		}
-		return true
+		draft := area.Clone()
+		editArea(draft)
+		if proto.Equal(area, draft) {
+			return
+		}
+		area = draft.Clone()
+	}
+
+	// A listener, version or upstream change may have happened during the edit.
+	c := &app.transport.local
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current := c.current.Load()
+	d := app.newDiscoveryRecord(app.runtimeConfig())
+	d.Metadata, d.Area, d.Runtime = metadata, area, runtime
+	d.Listen, d.Gateways = current.discovery.Listen, current.discovery.Gateways
+	c.publish(&localDiscoverySnapshot{
+		discovery: d, topology: current.topology, listenVersion: current.listenVersion,
 	})
+	changed = true
+	if editMetadata != nil {
+		app.discovery.SetMaybeUpdateKeepaliveDiscoveryMetadata()
+	} else {
+		app.discovery.SetMaybeUpdateKeepaliveDiscoveryArea()
+	}
 }
 
 // OpenEtcdLogger loads the first category of atapp.etcd.log for one cluster.

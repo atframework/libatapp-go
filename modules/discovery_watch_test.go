@@ -63,7 +63,7 @@ func TestWatchCallbacksFollowAppliedEvents(t *testing.T) {
 	send(false)
 	event.KV.Value = []byte(`{"id":17,"name":"peer","pid":9}`)
 	send(false)
-	if node != m.nodes.GetNodeByID(17) || node.GetDiscoveryInfo().Pid != 9 {
+	if node != m.nodes.GetNodeByID(17) || node.GetDiscoveryInfo().GetPid() != 9 {
 		t.Fatal("changed record invalidated node identity")
 	}
 	event.Type = etcdcli.WatchDelete

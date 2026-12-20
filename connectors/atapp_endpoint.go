@@ -145,13 +145,13 @@ func (h *ConnectionHandle) Close() {
 	}
 }
 
-func MatchGateway(g *pb.AtappGateway, hostname string, m *pb.AtappMetadata) bool {
-	if g.GetAddress() == "" || g.MatchScope != "" && g.MatchScope != m.GetScope() {
+func MatchGateway(g pb.Readonly_AtappGateway, hostname string, m pb.Readonly_AtappMetadata) bool {
+	if g.GetAddress() == "" || g.GetMatchScope() != "" && g.GetMatchScope() != m.GetScope() {
 		return false
 	}
-	match := func(items []string, key string) bool {
+	match := func(items pb.ReadonlySlice[string], key string) bool {
 		required := false
-		for _, it := range items {
+		for _, it := range items.All() {
 			if it == "" {
 				continue
 			}
@@ -162,11 +162,11 @@ func MatchGateway(g *pb.AtappGateway, hostname string, m *pb.AtappMetadata) bool
 		}
 		return !required
 	}
-	if !match(g.MatchHosts, hostname) || !match(g.MatchNamespaces, m.GetNamespaceName()) {
+	if !match(g.GetMatchHosts(), hostname) || !match(g.GetMatchNamespaces(), m.GetNamespaceName()) {
 		return false
 	}
-	for k, v := range g.MatchLabels {
-		if k != "" && v != "" && m.GetLabels()[k] != v {
+	for k, v := range g.GetMatchLabels().All() {
+		if label, _ := m.GetLabels().Get(k); k != "" && v != "" && label != v {
 			return false
 		}
 	}
@@ -186,6 +186,7 @@ type Endpoint struct {
 	appliedVersion             etcdcli.EtcdDataVersion
 	appliedInheritedLabelsHash uint64
 	onUpdateDiscovery          func(*etcdcli.EtcdDiscoveryNode)
+	onConnect                  func(*Endpoint, *etcdcli.EtcdDiscoveryNode)
 	notifyPending, notifying   bool
 	gc, wake                   time.Time
 	mu                         sync.Mutex
@@ -443,6 +444,14 @@ func (e *Endpoint) SetOnUpdateDiscovery(fn func(*etcdcli.EtcdDiscoveryNode)) {
 	e.mu.Unlock()
 }
 
+// SetOnConnect installs the initial dial and discovery-driven retries. An
+// existing handle owns its own reconnect policy, even while it is unready.
+func (e *Endpoint) SetOnConnect(fn func(*Endpoint, *etcdcli.EtcdDiscoveryNode)) {
+	e.mu.Lock()
+	e.onConnect = fn
+	e.mu.Unlock()
+}
+
 func (e *Endpoint) now() time.Time {
 	if owner := e.GetOwner(); owner != nil {
 		return owner.GetSysNow()
@@ -490,14 +499,14 @@ func (e *Endpoint) StageDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 		e.appliedID = id
 	}
 	e.appliedName = name
-	if (ver.CreateRevision != 0 || ver.ModifyRevision != 0 || ver.Version != 0 || e.notifying && sameNode) &&
+	if sameNode && (ver != (etcdcli.EtcdDataVersion{}) || e.notifying) &&
 		e.appliedVersion == ver &&
 		e.appliedInheritedLabelsHash == currentInheritedHash {
 		return
 	}
 	e.appliedVersion = ver
 	e.appliedInheritedLabelsHash = currentInheritedHash
-	e.notifyPending = e.onUpdateDiscovery != nil
+	e.notifyPending = e.onUpdateDiscovery != nil || e.onConnect != nil
 }
 
 // FlushDiscovery serializes callbacks and coalesces reentrant updates to the latest node.
@@ -514,12 +523,21 @@ func (e *Endpoint) FlushDiscovery() {
 	}()
 	for e.notifyPending && !e.closed {
 		e.notifyPending = false
-		hook, n := e.onUpdateDiscovery, e.discovery
-		if hook != nil {
+		n := e.discovery
+		if hook := e.onUpdateDiscovery; hook != nil {
 			e.mu.Unlock()
 			func() {
 				defer e.mu.Lock()
 				hook(n)
+			}()
+		}
+		// A reentrant hook can remove the endpoint, attach a handle or
+		// publish a replacement. Only dial for the latest pending record.
+		if connect := e.onConnect; connect != nil && !e.closed && !e.notifyPending && e.discovery == n && len(e.handles) == 0 {
+			e.mu.Unlock()
+			func() {
+				defer e.mu.Lock()
+				connect(e, n)
 			}()
 		}
 	}
@@ -561,17 +579,29 @@ func (e *Endpoint) NeedsGC(now time.Time) bool {
 
 func (e *Endpoint) RemoveConnectionHandle(h *ConnectionHandle) {
 	e.mu.Lock()
+	temporary := false
 	i := slices.Index(e.handles, h)
 	if i >= 0 {
 		e.handles = slices.Delete(e.handles, i, i+1)
 		h.endpoint.CompareAndSwap(e, nil)
 		if len(e.handles) == 0 {
-			e.gc = e.now().Add(e.gcTimeout)
+			// An anonymous command endpoint has no index through which it
+			// could be reused. Release its queue and wakeup with its last handle.
+			temporary = e.discovery != nil && e.appliedID == 0 && e.appliedName == ""
+			if temporary {
+				e.closed = true
+			} else {
+				e.gc = e.now().Add(e.gcTimeout)
+			}
 		}
 	}
 	e.mu.Unlock()
 	if i >= 0 {
-		e.reschedule()
+		if temporary {
+			e.CancelPendingMessages()
+		} else {
+			e.reschedule()
+		}
 		h.SetReady(false)
 		h.Close()
 	}

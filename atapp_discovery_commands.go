@@ -48,7 +48,7 @@ func (app *AppInstance) discoveryCommand(argv []string) ([]string, connectors.Co
 		var out []string
 		for i := start; i < end; i++ {
 			n := nodes[i]
-			data, err := (protojson.MarshalOptions{UseProtoNames: true}).Marshal(n.GetDiscoveryInfo())
+			data, err := n.GetDiscoveryInfo().MarshalProtoJSON(protojson.MarshalOptions{UseProtoNames: true})
 			if err != nil {
 				return nil, connectors.InvalidParams
 			}

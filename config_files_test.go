@@ -161,7 +161,7 @@ func TestBusInheritedLabelsHashOnReload(t *testing.T) {
 		t.Fatal("inherited label ordering or hash")
 	}
 	a.config.ConfigPb.Name = "route-2"
-	a.refreshRuntimeConfigAfterSetup()
+	a.refreshRuntimeConfigAfterSetup(a.localDiscovery().discovery)
 	if got := a.GetHashCode(); got != "AE704F84D24BC2D930D43B554C206AB3" {
 		t.Errorf("route-2 hash_code after setup = %s", got)
 	}

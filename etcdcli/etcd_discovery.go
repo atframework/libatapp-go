@@ -41,7 +41,9 @@ type EtcdDiscoveryNode struct {
 	contextID uint64
 	nameHash  [2]uint64
 	ingress   int
+	gateways  []*pb.AtappGateway
 	withdrawn bool
+	local     bool
 	types.PrivateData
 	onDestroy func(*EtcdDiscoveryNode)
 	allocated bool
@@ -49,6 +51,15 @@ type EtcdDiscoveryNode struct {
 
 // NewEtcdDiscoveryNode creates a node whose destruction hook also runs on garbage collection.
 func NewEtcdDiscoveryNode() *EtcdDiscoveryNode { return &EtcdDiscoveryNode{allocated: true} }
+
+// NewLocalDiscoveryNode shares an immutable record with its publisher.
+// The publisher must never modify info or its nested fields after this call.
+func NewLocalDiscoveryNode(info *pb.AtappDiscovery) *EtcdDiscoveryNode {
+	return &EtcdDiscoveryNode{
+		allocated: true, local: true, info: info,
+		gateways: ingressGateways(info), nameHash: hash([]byte(info.GetName()), HashSeed),
+	}
+}
 
 func (n *EtcdDiscoveryNode) SetOnDestroy(fn func(*EtcdDiscoveryNode)) {
 	n.mu.Lock()
@@ -84,19 +95,27 @@ func (n *EtcdDiscoveryNode) Close() {
 	}
 }
 
+// CopyFrom replaces a watch record. Local snapshots are immutable and ignore writes.
 func (n *EtcdDiscoveryNode) CopyFrom(info *pb.AtappDiscovery, version EtcdDataVersion, contextID uint64) {
+	if n.local {
+		return
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.info = info.Clone()
+	n.gateways = ingressGateways(n.info)
 	n.nameHash = hash([]byte(n.info.Name), HashSeed)
 	n.version = version
 	n.contextID = contextID
 	n.withdrawn = false
 }
-func (n *EtcdDiscoveryNode) GetDiscoveryInfo() *pb.AtappDiscovery {
+
+// GetDiscoveryInfo returns a zero-copy view of one revision. CopyFrom replaces
+// the record, so the view remains valid after subsequent updates.
+func (n *EtcdDiscoveryNode) GetDiscoveryInfo() pb.Readonly_AtappDiscovery {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	return n.info.Clone()
+	return n.info.AsReadonly()
 }
 
 // GetRoutingKey reads the key and revision together. Withdrawn nodes remain
@@ -113,6 +132,9 @@ func (n *EtcdDiscoveryNode) GetVersion() EtcdDataVersion {
 	return n.version
 }
 func (n *EtcdDiscoveryNode) UpdateVersion(v EtcdDataVersion, upgrade bool) {
+	if n.local {
+		return
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.version.Update(v, upgrade)
@@ -125,50 +147,48 @@ func (n *EtcdDiscoveryNode) GetContextAddr() uint64 {
 func (n *EtcdDiscoveryNode) GetIngressSize() int {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	return ingressSize(n.info)
+	return len(n.gateways)
 }
 func (n *EtcdDiscoveryNode) ResetIngressIndex() { n.mu.Lock(); n.ingress = 0; n.mu.Unlock() }
-func (n *EtcdDiscoveryNode) NextIngressGateway() *pb.AtappGateway {
+func (n *EtcdDiscoveryNode) NextIngressGateway() pb.Readonly_AtappGateway {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	size := ingressSize(n.info)
+	size := len(n.gateways)
 	if size == 0 {
-		return &pb.AtappGateway{}
+		return pb.Readonly_AtappGateway{}
 	}
 	n.ingress %= size
-	g := ingressGateway(n.info, n.ingress)
+	g := n.gateways[n.ingress].AsReadonly()
 	n.ingress++
 	return g
 }
 
 // IngressGateways iterates one discovery revision without sharing the public cursor.
-func (n *EtcdDiscoveryNode) IngressGateways(yield func(*pb.AtappGateway) bool) {
+func (n *EtcdDiscoveryNode) IngressGateways(yield func(pb.Readonly_AtappGateway) bool) {
 	n.mu.RLock()
-	info := n.info
+	gateways := n.gateways
 	n.mu.RUnlock()
-	for i := range ingressSize(info) {
-		if !yield(ingressGateway(info, i)) {
+	for _, g := range gateways {
+		if !yield(g.AsReadonly()) {
 			return
 		}
 	}
 }
 
-func ingressSize(info *pb.AtappDiscovery) int {
-	if size := len(info.GetGateways()); size != 0 {
-		return size
+// Derive fallback gateways once per revision, including namespace filtering.
+func ingressGateways(info *pb.AtappDiscovery) []*pb.AtappGateway {
+	if len(info.GetGateways()) > 0 {
+		return info.Gateways
 	}
-	return len(info.GetListen())
-}
-
-func ingressGateway(info *pb.AtappDiscovery, i int) *pb.AtappGateway {
-	if len(info.Gateways) > 0 {
-		return info.Gateways[i].Clone()
+	var namespaces []string
+	if ns := info.GetMetadata().GetNamespaceName(); ns != "" {
+		namespaces = []string{ns}
 	}
-	g := &pb.AtappGateway{Address: info.Listen[i], MatchScope: info.Metadata.GetScope()}
-	if ns := info.Metadata.GetNamespaceName(); ns != "" {
-		g.MatchNamespaces = []string{ns}
+	gateways := make([]*pb.AtappGateway, len(info.GetListen()))
+	for i, addr := range info.GetListen() {
+		gateways[i] = &pb.AtappGateway{Address: addr, MatchScope: info.Metadata.GetScope(), MatchNamespaces: namespaces}
 	}
-	return g
+	return gateways
 }
 
 func MatchMetadata(rule, m *pb.AtappMetadata) bool {
@@ -306,6 +326,9 @@ func (s *EtcdDiscoverySet) AddNode(n *EtcdDiscoveryNode) {
 // ApplyWatchUpdate publishes a PUT or removes both matches for a DELETE (node == nil).
 // Workers may retain a previous selection after it has left the routing indexes.
 func (s *EtcdDiscoverySet) ApplyWatchUpdate(node *EtcdDiscoveryNode, info *pb.AtappDiscovery, version EtcdDataVersion, origin uint64) {
+	if node != nil && node.local {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	byID, byName := s.ids[info.GetId()], s.names[info.GetName()]
@@ -314,10 +337,12 @@ func (s *EtcdDiscoverySet) ApplyWatchUpdate(node *EtcdDiscoveryNode, info *pb.At
 	}
 	for _, old := range []*EtcdDiscoveryNode{byID, byName} {
 		if old != nil && old != node {
-			old.mu.Lock()
-			old.version.Update(version, node == nil)
-			old.withdrawn = true
-			old.mu.Unlock()
+			if !old.local {
+				old.mu.Lock()
+				old.version.Update(version, node == nil)
+				old.withdrawn = true
+				old.mu.Unlock()
+			}
 			s.remove(old)
 		}
 	}

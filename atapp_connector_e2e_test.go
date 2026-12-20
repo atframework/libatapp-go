@@ -18,19 +18,19 @@ import (
 )
 
 type e2eNodeOpts struct {
-	id                    uint64
-	name                  string
-	proxy                 string
-	allowDirect           bool
-	requireSameUpstream   bool
-	inheritedLabels       []string
-	metadataLabels        map[string]string
-	messageTimeout        string
-	endpointGCTimeout     string
-	lostTopologyTimeout   string
-	reconnectStart        string
-	reconnectMax          string
-	reconnectMaxTryTimes  uint32
+	id                   uint64
+	name                 string
+	proxy                string
+	allowDirect          bool
+	requireSameUpstream  bool
+	inheritedLabels      []string
+	metadataLabels       map[string]string
+	messageTimeout       string
+	endpointGCTimeout    string
+	lostTopologyTimeout  string
+	reconnectStart       string
+	reconnectMax         string
+	reconnectMaxTryTimes uint32
 }
 
 func startE2EApp(t *testing.T, dir string, opts e2eNodeOpts) *AppInstance {
@@ -133,8 +133,36 @@ func pumpE2EApps(t *testing.T, timeout time.Duration, cond func() bool, apps ...
 
 func makeNodeDiscovery(app *AppInstance, rev int64) *etcdcli.EtcdDiscoveryNode {
 	n := etcdcli.NewEtcdDiscoveryNode()
-	n.CopyFrom(app.PackDiscovery(), etcdcli.EtcdDataVersion{CreateRevision: 1, ModifyRevision: rev, Version: rev}, 1)
+	n.CopyFrom(app.PackDiscovery().ToMessage(), etcdcli.EtcdDataVersion{CreateRevision: 1, ModifyRevision: rev, Version: rev}, 1)
 	return n
+}
+
+func TestE2EGatewayUsesUpdatedMetadata(t *testing.T) {
+	dir := t.TempDir()
+	a := startE2EApp(t, dir, e2eNodeOpts{id: 712, name: "left", allowDirect: true, metadataLabels: map[string]string{"team": "before"}})
+	b := startE2EApp(t, dir, e2eNodeOpts{id: 713, name: "right", allowDirect: true})
+	defer stopLifecycleRegressionApp(t, a)
+	defer stopLifecycleRegressionApp(t, b)
+	a.UpdateMetadata(func(m *pb.AtappMetadata) { m.Labels["team"] = "after" })
+	d := b.PackDiscovery().ToMessage()
+	d.Gateways = []*pb.AtappGateway{{Address: d.Listen[0], MatchLabels: map[string]string{"team": "after"}}}
+	n := etcdcli.NewEtcdDiscoveryNode()
+	n.CopyFrom(d, etcdcli.EtcdDataVersion{ModifyRevision: 1}, 1)
+	for _, x := range []*AppInstance{a, b} {
+		x.GetGlobalDiscovery().AddNode(n)
+		x.GetGlobalDiscovery().AddNode(makeNodeDiscovery(a, 1))
+		x.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, a.PackTopology().ToMessage())
+		x.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, b.PackTopology().ToMessage())
+	}
+	var received atomic.Bool
+	b.SetEvtOnForwardRequest(func(_ *AppInstance, _ AppMessageSender, msg Message) int32 {
+		received.Store(string(msg.Data) == "from-left")
+		return 0
+	})
+	require.True(t, a.MatchGateway(d.Gateways[0].AsReadonly()))
+	require.NoError(t, a.SendMessage(b.GetId(), 13, []byte("from-left")))
+	require.True(t, a.GetEndpointByID(b.GetId()).HasConnectionHandle())
+	pumpE2EApps(t, 4*time.Second, received.Load, a, b)
 }
 
 // Covers C++ Test Group A (atapp_direct_connect_test):
@@ -161,8 +189,8 @@ func TestE2EDirectConnectTypedCallbacksAndDiscoveryReload(t *testing.T) {
 	for _, a := range []*AppInstance{node1, node2} {
 		a.GetGlobalDiscovery().AddNode(d1)
 		a.GetGlobalDiscovery().AddNode(d2)
-		a.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, node1.PackTopology())
-		a.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, node2.PackTopology())
+		a.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, node1.PackTopology().ToMessage())
+		a.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, node2.PackTopology().ToMessage())
 	}
 
 	var connectedPeers atomic.Int32
@@ -253,7 +281,7 @@ func TestE2EUpstreamForwardDownstreamPendingAndTimeout(t *testing.T) {
 		name:        "upstream",
 		allowDirect: false,
 	})
-	upListen := upstream.PackDiscovery().GetListen()[0]
+	upListen := upstream.PackDiscovery().GetListen().At(0)
 	node1 := startE2EApp(t, dir, e2eNodeOpts{
 		id:             0x201,
 		name:           "leaf-1",
@@ -277,7 +305,7 @@ func TestE2EUpstreamForwardDownstreamPendingAndTimeout(t *testing.T) {
 	for _, target := range []*AppInstance{upstream, node1, node2} {
 		for _, peer := range []*AppInstance{upstream, node1, node2} {
 			target.GetGlobalDiscovery().AddNode(makeNodeDiscovery(peer, 1))
-			target.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, peer.PackTopology())
+			target.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, peer.PackTopology().ToMessage())
 		}
 	}
 
@@ -364,7 +392,7 @@ func TestE2EUpstreamForwardDownstreamPendingAndTimeout(t *testing.T) {
 func TestE2EDiscoveryReconnectBackoffAndLostTopology(t *testing.T) {
 	dir := t.TempDir()
 	upstream := startE2EApp(t, dir, e2eNodeOpts{id: 0x503, name: "up-503", allowDirect: true})
-	upListen := upstream.PackDiscovery().GetListen()[0]
+	upListen := upstream.PackDiscovery().GetListen().At(0)
 
 	node1 := startE2EApp(t, dir, e2eNodeOpts{
 		id:                   0x501,
@@ -397,7 +425,7 @@ func TestE2EDiscoveryReconnectBackoffAndLostTopology(t *testing.T) {
 			a.GetGlobalDiscovery().AddNode(dn)
 		}
 		for _, peer := range []*AppInstance{upstream, node1, node2} {
-			a.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, peer.PackTopology())
+			a.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, peer.PackTopology().ToMessage())
 		}
 	}
 
@@ -434,7 +462,7 @@ func TestE2EDiscoveryReconnectBackoffAndLostTopology(t *testing.T) {
 	dbgAfterPut := conn1.GetConnectionHandleDebugInfo(node2.GetId())
 	require.Zero(t, dbgAfterPut.Flags&connectors.HandleFlagWaitingDiscovery)
 
-	node1.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, node2.PackTopology())
+	node1.GetAtbusConnector().UpdateTopology(etcdcli.WatchPut, node2.PackTopology().ToMessage())
 	pumpE2EApps(t, 5*time.Second, func() bool {
 		return conn1.IsConnectionHandleReady(node2.GetId())
 	}, upstream, node1, node2)
@@ -442,7 +470,7 @@ func TestE2EDiscoveryReconnectBackoffAndLostTopology(t *testing.T) {
 	// ---- G: Lost topology recovery before grace deadline ----
 	conn1.UpdateTopology(etcdcli.WatchDelete, &pb.AtappTopologyInfo{Id: node2.GetId()})
 	require.True(t, conn1.HasLostTopologyFlag(node2.GetId()))
-	conn1.UpdateTopology(etcdcli.WatchPut, node2.PackTopology())
+	conn1.UpdateTopology(etcdcli.WatchPut, node2.PackTopology().ToMessage())
 	require.False(t, conn1.HasLostTopologyFlag(node2.GetId()))
 
 	// ---- E.2 & E.3: Exponential backoff (2s -> 4s -> 8s) and max_try_times=4 handle removal via SetSysNow ----

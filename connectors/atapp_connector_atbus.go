@@ -52,6 +52,7 @@ type BusEvent struct {
 
 type ConnectorAtbus struct {
 	topologyChanged atomic.Bool
+	listenVersion   atomic.Uint64
 	discovery       *etcdcli.EtcdDiscoverySet
 	command         func([]string) ([]string, Code)
 	nowFunc         atomic.Pointer[func() time.Time]
@@ -59,6 +60,7 @@ type ConnectorAtbus struct {
 	mu              sync.Mutex
 	node            bus.Node
 	conf            *pb.AtappConfigure
+	localMetadata   func() pb.Readonly_AtappMetadata
 	routes          map[*ConnectionHandle]*busRoute
 	peers           map[uint64]*busPeer
 	labelPeers      map[uint64]struct{}
@@ -71,9 +73,9 @@ type ConnectorAtbus struct {
 	registered      []uint64
 }
 
-func stringSet(ss []string) map[string]struct{} {
-	m := make(map[string]struct{}, len(ss))
-	for _, s := range ss {
+func stringSet(ss pb.ReadonlySlice[string]) map[string]struct{} {
+	m := make(map[string]struct{}, ss.Len())
+	for _, s := range ss.All() {
 		m[s] = struct{}{}
 	}
 	return m
@@ -85,22 +87,26 @@ func (c *ConnectorAtbus) GetSupportProtocols() []string {
 	return []string{"unix", "pipe", "ipv4", "ipv6", "atcp", "dns"}
 }
 
-func inherited(labels map[string]string, keys []string) map[string]string {
+func inherited(labels pb.ReadonlyMap[string, string], keys []string) map[string]string {
 	out := map[string]string{}
 	for _, k := range keys {
-		if v := labels[k]; v != "" {
+		if v, ok := labels.Get(k); ok && v != "" {
 			out[k] = v
 		}
 	}
 	return out
 }
-func busGateways(gateways []*pb.AtappGateway, keys []string) []bt.Gateway {
+func busGateways(gateways pb.ReadonlySliceView[*pb.AtappGateway, pb.Readonly_AtappGateway], keys []string) []bt.Gateway {
 	var out []bt.Gateway
-	for _, g := range gateways {
+	for _, g := range gateways.All() {
 		if g.GetAddress() == "" {
 			continue
 		}
-		out = append(out, bt.Gateway{Address: g.Address, MatchScope: g.MatchScope, MatchHosts: stringSet(g.MatchHosts), MatchNamespaces: stringSet(g.MatchNamespaces), MatchLabels: inherited(g.MatchLabels, keys)})
+		out = append(out, bt.Gateway{
+			Address: g.GetAddress(), MatchScope: g.GetMatchScope(),
+			MatchHosts: stringSet(g.GetMatchHosts()), MatchNamespaces: stringSet(g.GetMatchNamespaces()),
+			MatchLabels: inherited(g.GetMatchLabels(), keys),
+		})
 	}
 	return out
 }
@@ -117,8 +123,8 @@ func nodeConfig(ctx context.Context, conf *pb.AtappConfigure) bt.NodeConfigure {
 	cfg.BackLog = b.GetBacklog()
 	cfg.Scope = conf.GetMetadata().GetScope()
 	cfg.NamespaceName = conf.GetMetadata().GetNamespaceName()
-	cfg.NodeLabels = inherited(conf.GetMetadata().GetLabels(), b.GetInheritedLabels())
-	cfg.Gateway = busGateways(b.GetGateways(), b.GetInheritedLabels())
+	cfg.NodeLabels = inherited(conf.GetMetadata().AsReadonly().GetLabels(), b.GetInheritedLabels())
+	cfg.Gateway = busGateways(b.AsReadonly().GetGateways(), b.GetInheritedLabels())
 	cfg.FirstIdleTimeout = b.GetFirstIdleTimeout().AsDuration()
 	cfg.PingInterval = b.GetPingInterval().AsDuration()
 	cfg.RetryInterval = b.GetRetryInterval().AsDuration()
@@ -192,7 +198,11 @@ func (c *ConnectorAtbus) OnStartListen(addr string) Code {
 	if c.node == nil {
 		return app.EN_ATAPP_ERR_SETUP_ATBUS
 	}
-	return Code(c.node.Listen(addr))
+	code := Code(c.node.Listen(addr))
+	if code == OK {
+		c.listenVersion.Add(1)
+	}
+	return code
 }
 
 func (c *ConnectorAtbus) initNode(ctx context.Context, id uint64, conf *pb.AtappConfigure) error {
@@ -291,6 +301,7 @@ func (c *ConnectorAtbus) initNode(ctx context.Context, id uint64, conf *pb.Atapp
 		return ec.EN_ATBUS_ERR_SUCCESS
 	})
 	c.node = n
+	c.listenVersion.Add(1)
 	c.conf = conf.Clone()
 	c.routes = make(map[*ConnectionHandle]*busRoute)
 	c.dials = make(map[uint64]*busDial)
@@ -304,6 +315,25 @@ func (c *ConnectorAtbus) enqueue(event BusEvent) {
 	c.eventMu.Unlock()
 }
 
+// ListenVersion changes when the connector starts, adds a listener or closes.
+func (c *ConnectorAtbus) ListenVersion() uint64 { return c.listenVersion.Load() }
+
+// UpstreamID reads the current parent without copying the listen addresses.
+func (c *ConnectorAtbus) UpstreamID() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.upstreamID()
+}
+
+func (c *ConnectorAtbus) upstreamID() uint64 {
+	if c.node != nil {
+		if up := c.node.GetUpstreamEndpoint(); up != nil {
+			return uint64(up.GetId())
+		}
+	}
+	return 0
+}
+
 func (c *ConnectorAtbus) Info() (listen []string, upstream uint64, active bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -313,10 +343,7 @@ func (c *ConnectorAtbus) Info() (listen []string, upstream uint64, active bool) 
 	for _, a := range c.node.GetListenList() {
 		listen = append(listen, a.GetAddress())
 	}
-	if up := c.node.GetUpstreamEndpoint(); up != nil {
-		upstream = uint64(up.GetId())
-	}
-	return listen, upstream, true
+	return listen, c.upstreamID(), true
 }
 
 func (c *ConnectorAtbus) UpdateTopology(t etcdcli.EtcdWatchEvent, p *pb.AtappTopologyInfo) {
@@ -496,7 +523,7 @@ func topologyPolicy(conf *pb.AtappConfigure) bt.TopologyPolicyRule {
 	rule := conf.GetBus().GetTopology().GetRule()
 	policy := bt.TopologyPolicyRule{RequireSameProcess: rule.GetRequireSameProcess(), RequireSameHostName: rule.GetRequireSameHost(), RequireLabelValues: map[string]map[string]struct{}{}}
 	for key, values := range rule.GetMatchLabel() {
-		policy.RequireLabelValues[key] = stringSet(values.GetValue())
+		policy.RequireLabelValues[key] = stringSet(values.AsReadonly().GetValue())
 	}
 	return policy
 }
@@ -715,7 +742,7 @@ func (c *ConnectorAtbus) SetDiscoverySet(set *etcdcli.EtcdDiscoverySet) {
 	c.mu.Unlock()
 }
 
-func checkAddressConnectable(addr, hostname string, info *pb.AtappDiscovery) bool {
+func checkAddressConnectable(addr, hostname string, info pb.Readonly_AtappDiscovery) bool {
 	return !util.IsSimplexAddress(addr) && (!util.IsLocalProcessAddress(addr) || info.GetPid() == int32(os.Getpid())) && (!util.IsLocalHostAddress(addr) || info.GetHostname() == hostname)
 }
 
@@ -723,15 +750,28 @@ func CheckAddressConnectable(addr string, n *etcdcli.EtcdDiscoveryNode) bool {
 	return n != nil && checkAddressConnectable(addr, bus.NewNode().GetHostname(), n.GetDiscoveryInfo())
 }
 
+// SetLocalMetadataSource provides the current immutable metadata for gateway
+// selection. The source runs under the connector lock and must not reenter it.
+func (c *ConnectorAtbus) SetLocalMetadataSource(source func() pb.Readonly_AtappMetadata) {
+	c.mu.Lock()
+	c.localMetadata = source
+	c.mu.Unlock()
+}
+
 func (c *ConnectorAtbus) ingressAddress(n *etcdcli.EtcdDiscoveryNode) string {
-	var info pb.AtappDiscovery
-	n.CopyKeyTo(&info)
+	info := n.GetDiscoveryInfo()
 	hostname := c.node.GetHostname()
+	metadata := c.conf.GetMetadata().AsReadonly()
+	if c.localMetadata != nil {
+		if current := c.localMetadata(); !current.IsNil() {
+			metadata = current
+		}
+	}
 	for g := range n.IngressGateways {
-		if !MatchGateway(g, hostname, c.conf.GetMetadata()) || !checkAddressConnectable(g.Address, hostname, &info) {
+		if !MatchGateway(g, hostname, metadata) || !checkAddressConnectable(g.GetAddress(), hostname, info) {
 			continue
 		}
-		return g.Address
+		return g.GetAddress()
 	}
 	return ""
 }
@@ -901,6 +941,7 @@ func (c *ConnectorAtbus) Close() {
 	c.mu.Lock()
 	node := c.node
 	c.node = nil
+	c.listenVersion.Add(1)
 	bound := c.routes
 	c.routes = nil
 	c.dials = nil
@@ -990,22 +1031,22 @@ func (c *ConnectorAtbus) UpdateDiscovery(n *etcdcli.EtcdDiscoveryNode) {
 	}
 }
 
-func (c *ConnectorAtbus) reloadPeerEndpoint(ep bt.Endpoint, info *pb.AtappDiscovery) {
+func (c *ConnectorAtbus) reloadPeerEndpoint(ep bt.Endpoint, info pb.Readonly_AtappDiscovery) {
 	if c.labelPeers == nil {
 		c.labelPeers = make(map[uint64]struct{})
 	}
-	c.labelPeers[info.Id] = struct{}{}
+	c.labelPeers[info.GetId()] = struct{}{}
 	keys := c.conf.GetBus().GetInheritedLabels()
-	gateways := busGateways(info.Gateways, keys)
-	meta := info.Metadata
+	gateways := busGateways(info.GetGateways(), keys)
+	meta := info.GetMetadata()
 	if len(gateways) == 0 {
-		for _, addr := range info.Listen {
+		for _, addr := range info.GetListen().All() {
 			if addr == "" {
 				continue
 			}
 			g := bt.Gateway{Address: addr, MatchScope: meta.GetScope()}
 			if ns := meta.GetNamespaceName(); ns != "" {
-				g.MatchNamespaces = stringSet([]string{ns})
+				g.MatchNamespaces = map[string]struct{}{ns: {}}
 			}
 			gateways = append(gateways, g)
 		}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/atframework/libatapp-go/protocol/atframe"
 	libatapp_types "github.com/atframework/libatapp-go/types"
 	"github.com/stretchr/testify/require"
 )
@@ -115,13 +116,20 @@ func TestAppLifecycleMetadataSurvivesReloadUnlessExplicitlyConfigured(t *testing
 	app := NewAppInstance()
 	path := writeLifecycleRegressionConfig(t, "")
 	require.NoError(t, app.LoadConfig(path, "atapp", "", nil))
-	app.SetMetadataLabel("generation", "runtime")
+	app.UpdateMetadata(func(m *pb.AtappMetadata) { m.Labels["generation"] = "runtime" })
+	app.UpdateArea(func(a *pb.AtappArea) { a.Region = "east" })
 	require.NoError(t, app.LoadConfig(path, "atapp", "", nil))
-	require.Equal(t, "runtime", app.GetMetadata().GetLabels()["generation"])
+	require.Equal(t, "runtime", testLabel(app.GetMetadata().GetLabels(), "generation"))
+	require.Equal(t, "east", app.GetArea().GetRegion())
 
 	require.NoError(t, os.WriteFile(path, []byte("atapp:\n  id: '42'\n  name: lifecycle\n  metadata: {labels: {generation: configured}}\n"), 0o600))
 	require.NoError(t, app.LoadConfig(path, "atapp", "", nil))
-	require.Equal(t, "configured", app.GetMetadata().GetLabels()["generation"])
+	require.Equal(t, "configured", testLabel(app.GetMetadata().GetLabels(), "generation"))
+	require.Equal(t, "east", app.GetArea().GetRegion())
+	require.NoError(t, os.WriteFile(path, []byte("atapp:\n  area: {region: west}\n"), 0o600))
+	require.NoError(t, app.LoadConfig(path, "atapp", "", nil))
+	require.Equal(t, "west", app.GetArea().GetRegion())
+	require.Equal(t, "configured", testLabel(app.GetMetadata().GetLabels(), "generation"))
 }
 
 func TestAppLifecycleInitReloadDisableAndBusyTick(t *testing.T) {
@@ -133,6 +141,8 @@ func TestAppLifecycleInitReloadDisableAndBusyTick(t *testing.T) {
 		require.False(t, active, "atbus started before module Setup")
 		app.config.ConfigPb.Id = "43"
 		app.config.ConfigPb.Name = "setup-name"
+		app.UpdateMetadata(func(m *pb.AtappMetadata) { m.Name = "setup-7" })
+		app.config.ConfigPb.Area = &pb.AtappArea{Region: "east"}
 		return nil
 	}
 	ticks := 0
@@ -145,6 +155,8 @@ func TestAppLifecycleInitReloadDisableAndBusyTick(t *testing.T) {
 	require.NoError(t, app.Init(args))
 	require.Equal(t, uint64(43), app.GetId())
 	require.Equal(t, "setup-name", app.GetAppName())
+	require.Equal(t, int32(7), app.GetRuntimeStatefulPodIndex())
+	require.Equal(t, "east", app.GetArea().GetRegion())
 	require.ErrorIs(t, app.Init(args), libatapp_types.EN_ATAPP_ERR_ALREADY_INITED)
 	require.Equal(t, 1, m.prereloadCalls)
 	require.Equal(t, 1, m.setupLogCalls)
@@ -160,6 +172,8 @@ func TestAppLifecycleInitReloadDisableAndBusyTick(t *testing.T) {
 	require.NoError(t, app.Reload())
 	require.Equal(t, uint64(43), app.GetId())
 	require.Equal(t, "setup-name", app.GetAppName())
+	require.Equal(t, "setup-7", app.GetMetadata().GetName())
+	require.Equal(t, "east", app.GetArea().GetRegion())
 	require.Equal(t, 2, m.prereloadCalls)
 	require.Equal(t, 2, m.setupLogCalls)
 	stopLifecycleRegressionApp(t, app)
