@@ -501,7 +501,7 @@ func (app *AppInstance) connectEndpoint(e *connectors.Endpoint, n *etcdcli.EtcdD
 	}
 	if self := t.self.Load(); self != nil && self.ep == e {
 		h := connectors.NewConnectionHandle(&t.loop, id)
-		if code, accepted := t.loop.OnStartConnect(n, e, "loopback://"+app.GetAppName(), h); code == connectors.OK && accepted {
+		if code, accepted := t.loop.OnStartConnect(n, e, connectors.SchemeLoopback+"://"+app.GetAppName(), h); code == connectors.OK && accepted {
 			e.AddConnectionHandle(h)
 		}
 		return
@@ -645,14 +645,14 @@ func (app *AppInstance) dispatchTransport(e connectors.BusEvent) int32 {
 	if e.EndpointEvent != "" {
 		var ret int32
 		switch e.EndpointEvent {
-		case "app_shutdown":
+		case AppEventShutdown:
 			_ = app.Stop()
 			return 0
-		case "app_connected":
+		case AppEventConnected:
 			if fn := app.GetEvtOnAppConnected(); fn != nil {
 				ret = fn(app, e.BusEndpoint, int32(e.Result))
 			}
-		case "app_disconnected":
+		case AppEventDisconnected:
 			if fn := app.GetEvtOnAppDisconnected(); fn != nil {
 				ret = fn(app, e.BusEndpoint, int32(e.Result))
 			}
@@ -679,9 +679,9 @@ func (app *AppInstance) dispatchTransport(e connectors.BusEvent) int32 {
 		Remote:         remote,
 	}
 	var ret int32
-	name := "forward_request"
+	name := AppEventForwardRequest
 	if e.Response {
-		name = "forward_response"
+		name = AppEventForwardResponse
 		if fn := app.GetEvtOnForwardResponse(); fn != nil {
 			ret = fn(app, sender, e.Message, int32(e.Result))
 		}
@@ -864,8 +864,10 @@ func (t *appTransport) forgetEndpoint(ep *connectors.Endpoint) {
 }
 
 func statefulPodIndex(podName string) int32 {
-	index := int32(-1)
+	const unknownPodIndex int32 = -1
+	index := unknownPodIndex
 
+	// 这里遵从K8S的Stateful Pod的规则
 	if i := strings.LastIndexByte(podName, '-'); i >= 0 {
 		if v, err := strconv.ParseUint(podName[i+1:], 10, 31); err == nil {
 			index = int32(v)

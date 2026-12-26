@@ -11,6 +11,32 @@ import (
 	atframe_protocol "github.com/atframework/libatapp-go/protocol/atframe"
 )
 
+// Log level names shared by application and discovery configuration.
+const (
+	LogLevelDebug    = "debug"
+	LogLevelFatal    = "fatal"
+	LogLevelDisable  = "disable"
+	LogLevelDisabled = "disabled"
+	LogLevelNotice   = "notice"
+	LogLevelTrace    = "trace"
+)
+
+// Built-in lifecycle events.
+const (
+	AppEventAllModuleInited  = "all_module_inited"
+	AppEventAllModuleCleaned = "all_module_cleaned"
+	AppEventFinally          = "finally"
+)
+
+// Transport events. Shutdown is consumed by the transport dispatcher.
+const (
+	AppEventConnected       = "app_connected"
+	AppEventDisconnected    = "app_disconnected"
+	AppEventShutdown        = "app_shutdown"
+	AppEventForwardRequest  = "forward_request"
+	AppEventForwardResponse = "forward_response"
+)
+
 // App 应用模式
 type AppMode int
 

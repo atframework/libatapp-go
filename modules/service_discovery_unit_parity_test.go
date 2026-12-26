@@ -18,6 +18,29 @@ import (
 
 func (*moduleTestOwner) IsCurrentUpgradeMode() bool { return false }
 
+func TestDiscoveryRegistrationAndWatchPaths(t *testing.T) {
+	// Build the slots without starting a remote cluster.
+	cfg := moduleTestEtcdConfig("", true, true)
+	cfg.Hosts = nil
+	m := NewServiceDiscoveryModule(newModuleTestOwner(cfg))
+	defer m.Cleanup()
+	require.NoError(t, m.Init(t.Context()))
+	c := m.GetClusterContext()
+
+	require.NoError(t, m.InitServiceDiscoveryKeepalivesWatchers(t.Context(), c, false))
+
+	actors := c.internalActors()
+	want := []string{"/services/topology", "/services/by_id", "/services/by_name"}
+	require.Len(t, actors, len(want))
+	require.Len(t, c.watchers, len(want))
+	for i, path := range want {
+		require.NotNil(t, actors[i])
+		require.NotNil(t, c.watchers[i])
+		require.Equal(t, path, c.watchers[i].GetPath())
+		require.Equal(t, path+"/module-owner-71", actors[i].GetPath())
+	}
+}
+
 func TestGenerateEtcdPathAndDataVersionParity(t *testing.T) {
 	// Plan §4.1: GenerateEtcdPath & watcher/node path helpers (4 boundary cases).
 	require.Equal(t, "/", GenerateEtcdPath(""))

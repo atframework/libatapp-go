@@ -80,12 +80,16 @@ func (m *ServiceDiscoveryModule) AddOnLoadTopologySnapshot(fn func(*ServiceDisco
 func (m *ServiceDiscoveryModule) AddOnTopologySnapshotLoaded(fn func(*ServiceDiscoveryModule)) func() {
 	return m.events.afterTopology.add(fn)
 }
-func (m *ServiceDiscoveryModule) hasSnapshot(slot int) bool {
+func (m *ServiceDiscoveryModule) hasSnapshot(slot snapshotSlot) bool {
 	c := m.GetClusterContext()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return len(c.snapshots[slot]) != 0
 }
-func (m *ServiceDiscoveryModule) HasDiscoverySnapshot() bool                    { return m.hasSnapshot(0) }
-func (m *ServiceDiscoveryModule) HasTopologySnapshot() bool                     { return m.hasSnapshot(1) }
+func (m *ServiceDiscoveryModule) HasDiscoverySnapshot() bool {
+	return m.hasSnapshot(snapshotSlotDiscovery)
+}
+func (m *ServiceDiscoveryModule) HasTopologySnapshot() bool {
+	return m.hasSnapshot(snapshotSlotTopology)
+}
 func (m *ServiceDiscoveryModule) GetGlobalDiscovery() *etcdcli.EtcdDiscoverySet { return &m.nodes }

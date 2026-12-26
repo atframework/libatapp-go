@@ -5,6 +5,13 @@ import (
 	"os"
 )
 
+const (
+	defaultBuildVersion = "v0.0.0"
+	unknownBuildValue   = "unknown"
+	buildModeDebug      = "DEBUG"
+	buildModeRelease    = "Release"
+)
+
 // BuildInfo 存储编译注入的信息
 type BuildInfo struct {
 	Version       string // 版本号
@@ -16,22 +23,22 @@ type BuildInfo struct {
 }
 
 var buildInfo = BuildInfo{
-	Version:       "v0.0.0",
-	GitCommit:     "unknown",
-	GitBranch:     "unknown",
-	BuildTime:     "unknown",
-	ConfigVersion: "unknown",
-	BuildMode:     "Release",
+	Version:       defaultBuildVersion,
+	GitCommit:     unknownBuildValue,
+	GitBranch:     unknownBuildValue,
+	BuildTime:     unknownBuildValue,
+	ConfigVersion: unknownBuildValue,
+	BuildMode:     buildModeRelease,
 }
 
 // 编译时注入的顶级变量（用于 ldflags）
 var (
-	Version   = "v0.0.0"
-	Commit    = "unknown"
-	Branch    = "unknown"
-	BuildTime = "unknown"
-	ConfigVer = "unknown"
-	BuildMode = "DEBUG"
+	Version   = defaultBuildVersion
+	Commit    = unknownBuildValue
+	Branch    = unknownBuildValue
+	BuildTime = unknownBuildValue
+	ConfigVer = unknownBuildValue
+	BuildMode = buildModeDebug
 )
 
 // initBuildInfo 初始化编译信息（从顶级变量同步到 buildInfo 结构体）
@@ -74,7 +81,7 @@ func PrintBuildInfo() {
 // 仅检查命令行参数中是否有 --info，不使用全局 flag 包避免污染其他参数
 func RegisterBuildInfoCommand() {
 	for _, arg := range os.Args[1:] {
-		if arg == "--info" || arg == "-info" {
+		if arg == cliArgInfo || arg == cliArgInfoShort {
 			// 确保 BuildInfo 被初始化
 			initBuildInfo()
 			PrintBuildInfo()

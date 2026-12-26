@@ -25,6 +25,26 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+const (
+	defaultDNSPort     = "53"
+	defaultHTTPSPort   = "443"
+	defaultProxyPrefix = "http://"
+	httpsScheme        = "https"
+	alpnHTTP11         = "http/1.1"
+	noProxyAll         = "*"
+	logFieldRPC        = "rpc"
+)
+
+const (
+	defaultTCPKeepalive         = 30 * time.Second
+	fallbackTLSHandshakeTimeout = 10 * time.Second
+	fallbackHTTPTimeout         = 30 * time.Second
+	maxHTTPErrorBodyBytes       = 16 << 10
+	authRefreshInterval         = 2 * time.Minute
+	authRetryInterval           = 3 * time.Second
+	minLeaseTTLSeconds          = 1
+)
+
 type EtcdClusterStats struct{ SumCreateRequests, SumSuccessRequests, SumErrorRequests, ContinueErrorRequests, ContinueSuccessRequests uint64 }
 
 type controlRequestContextKey struct{}
@@ -74,10 +94,22 @@ type EtcdCluster struct {
 
 func defaultEtcdConfig() *pb.AtappEtcd {
 	return &pb.AtappEtcd{
-		Cluster:   &pb.AtappEtcdCluster{AutoUpdate: true, UpdateInterval: durationpb.New(5 * time.Minute), RetryInterval: durationpb.New(time.Minute)},
-		Keepalive: &pb.AtappEtcdKeepalive{Timeout: durationpb.New(16 * time.Second), Ttl: durationpb.New(5 * time.Second), RetryInterval: durationpb.New(3 * time.Second)},
-		Request:   &pb.AtappEtcdRequest{Timeout: durationpb.New(10 * time.Second), InitializationTimeout: durationpb.New(3 * time.Second), ConnectTimeout: durationpb.New(5 * time.Second)},
-		Ssl:       &pb.AtappEtcdSsl{EnableAlpn: true},
+		Cluster: &pb.AtappEtcdCluster{
+			AutoUpdate:     true,
+			UpdateInterval: durationpb.New(defaultMemberUpdateInterval),
+			RetryInterval:  durationpb.New(defaultMemberRetryInterval),
+		},
+		Keepalive: &pb.AtappEtcdKeepalive{
+			Timeout:       durationpb.New(defaultLeaseTimeout),
+			Ttl:           durationpb.New(defaultLeaseRefreshInterval),
+			RetryInterval: durationpb.New(defaultRegistrationRetryInterval),
+		},
+		Request: &pb.AtappEtcdRequest{
+			Timeout:               durationpb.New(defaultRequestTimeout),
+			InitializationTimeout: durationpb.New(defaultInitRequestTimeout),
+			ConnectTimeout:        durationpb.New(defaultConnectTimeout),
+		},
+		Ssl: &pb.AtappEtcdSsl{EnableAlpn: true},
 	}
 }
 
@@ -153,7 +185,7 @@ func (c *EtcdCluster) initLocked() {
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.closed = make(chan struct{})
 	c.workersDone = make(chan struct{})
-	c.keepaliveRetryTimes = 8
+	c.keepaliveRetryTimes = defaultRegistrationRetryCount
 	if c.client == nil {
 		c.client = http.DefaultClient
 	}
@@ -182,7 +214,7 @@ func NewEtcdCluster(config *pb.AtappEtcd, client *http.Client) (*EtcdCluster, er
 }
 func newHTTPClient(conf *pb.AtappEtcd) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	dial := &net.Dialer{Timeout: conf.GetRequest().GetConnectTimeout().AsDuration(), KeepAlive: 30 * time.Second}
+	dial := &net.Dialer{Timeout: conf.GetRequest().GetConnectTimeout().AsDuration(), KeepAlive: defaultTCPKeepalive}
 	if servers := conf.GetRequest().GetDnsServers(); servers != "" {
 		addresses := strings.FieldsFunc(servers, func(r rune) bool { return r == ',' || r == ' ' })
 		if len(addresses) == 0 {
@@ -192,7 +224,7 @@ func newHTTPClient(conf *pb.AtappEtcd) (*http.Client, error) {
 			var err error
 			for _, addr := range addresses {
 				if _, _, e := net.SplitHostPort(addr); e != nil {
-					addr = net.JoinHostPort(addr, "53")
+					addr = net.JoinHostPort(addr, defaultDNSPort)
 				}
 				var conn net.Conn
 				conn, err = (&net.Dialer{}).DialContext(ctx, network, addr)
@@ -207,7 +239,7 @@ func newHTTPClient(conf *pb.AtappEtcd) (*http.Client, error) {
 	h := conf.GetHttp()
 	proxyRaw := h.GetProxy()
 	if proxyRaw != "" && !strings.Contains(proxyRaw, "://") {
-		proxyRaw = "http://" + proxyRaw
+		proxyRaw = defaultProxyPrefix + proxyRaw
 	}
 	if proxyRaw != "" {
 		proxy, err := url.Parse(proxyRaw)
@@ -221,7 +253,7 @@ func newHTTPClient(conf *pb.AtappEtcd) (*http.Client, error) {
 			host := strings.ToLower(r.URL.Hostname())
 			for _, item := range strings.Split(h.GetNoProxy(), ",") {
 				suffix := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(item), "."))
-				if suffix == "*" || host == suffix || suffix != "" && strings.HasSuffix(host, "."+suffix) {
+				if suffix == noProxyAll || host == suffix || suffix != "" && strings.HasSuffix(host, "."+suffix) {
 					return nil, nil
 				}
 			}
@@ -236,23 +268,23 @@ func newHTTPClient(conf *pb.AtappEtcd) (*http.Client, error) {
 	tr.TLSClientConfig = tlsConf
 	tr.ForceAttemptHTTP2 = ssl.GetEnableAlpn()
 	// HTTPS proxies terminate their own TLS session before the target TLS handshake.
-	if proxy, _ := url.Parse(proxyRaw); proxy != nil && strings.EqualFold(proxy.Scheme, "https") {
+	if proxy, _ := url.Parse(proxyRaw); proxy != nil && strings.EqualFold(proxy.Scheme, httpsScheme) {
 		proxyTLS, err := registryTLS(ssl, true)
 		if err != nil {
 			return nil, err
 		}
 		port := proxy.Port()
 		if port == "" {
-			port = "443"
+			port = defaultHTTPSPort
 		}
 		proxyAddr := net.JoinHostPort(proxy.Hostname(), port)
 		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			ctx, cancel := context.WithTimeout(ctx, duration(tr.TLSHandshakeTimeout, 10*time.Second))
+			ctx, cancel := context.WithTimeout(ctx, duration(tr.TLSHandshakeTimeout, fallbackTLSHandshakeTimeout))
 			defer cancel()
 			cfg := tlsConf.Clone()
 			if strings.EqualFold(addr, proxyAddr) {
 				cfg = proxyTLS.Clone()
-				cfg.NextProtos = []string{"http/1.1"}
+				cfg.NextProtos = []string{alpnHTTP11}
 			}
 			if cfg.ServerName == "" {
 				cfg.ServerName, _, _ = net.SplitHostPort(addr)
@@ -302,10 +334,10 @@ func (c *EtcdCluster) logRequest(path string, ready, failed bool) {
 	}
 	if failed {
 		if slog.LevelError >= threshold {
-			c.logger.LogError("etcd request failed", "rpc", path)
+			c.logger.LogError("etcd request failed", logFieldRPC, path)
 		}
 	} else if slog.LevelDebug >= threshold {
-		c.logger.LogDebug("etcd request completed", "rpc", path)
+		c.logger.LogDebug("etcd request completed", logFieldRPC, path)
 	}
 }
 
@@ -401,7 +433,7 @@ func (c *EtcdCluster) GetHTTPTimeoutMs() int64 {
 		timeout = req.GetTimeout().AsDuration()
 	}
 	if timeout.Milliseconds() <= 0 {
-		return 30000
+		return fallbackHTTPTimeout.Milliseconds()
 	}
 	return timeout.Milliseconds()
 }
@@ -443,7 +475,7 @@ func (c *EtcdCluster) newRequest(ctx context.Context, path string, input any, re
 		return nil, errors.New("etcd cluster is closing")
 	}
 	hosts := c.hosts
-	if len(hosts) == 0 && path == "/v3/cluster/member/list" {
+	if len(hosts) == 0 && path == apiMemberList {
 		hosts = c.configSnapshot().Hosts
 	}
 	if len(hosts) == 0 {
@@ -462,18 +494,18 @@ func (c *EtcdCluster) newRequest(ctx context.Context, path string, input any, re
 		req.Close = true
 	}
 	c.stats.SumCreateRequests++
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(headerContentType, contentTypeJSON)
 	if c.token != "" {
-		req.Header.Set("Authorization", c.token)
+		req.Header.Set(headerAuthorization, c.token)
 	}
 	if ua := c.configSnapshot().GetHttp().GetUserAgent(); ua != "" {
-		req.Header.Set("User-Agent", ua)
+		req.Header.Set(headerUserAgent, ua)
 	}
 	return c.traceRequest(ctx, req), nil
 }
 
 func (c *EtcdCluster) request(ctx context.Context, path string, input any, read func(*json.Decoder) error) error {
-	revoke := path == "/v3/kv/lease/revoke"
+	revoke := path == apiLeaseRevoke
 	req, err := c.newRequest(ctx, path, input, revoke)
 	if err != nil {
 		return err
@@ -524,7 +556,7 @@ func (c *EtcdCluster) do(req *http.Request, read func(*json.Decoder) error, revo
 		defer stop()
 	}
 	req = req.WithContext(ctx)
-	token := req.Header.Get("Authorization")
+	token := req.Header.Get(headerAuthorization)
 	path := req.URL.Path
 	control := req.Context().Value(controlRequestContextKey{}) != nil
 	defer func() {
@@ -561,8 +593,8 @@ func (c *EtcdCluster) do(req *http.Request, read func(*json.Decoder) error, revo
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode/100 != 2 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
 		var e struct {
 			Code  int
 			Error json.RawMessage
@@ -570,7 +602,9 @@ func (c *EtcdCluster) do(req *http.Request, read func(*json.Decoder) error, revo
 		_ = json.Unmarshal(body, &e)
 		var nested struct{ Code int }
 		_ = json.Unmarshal(e.Error, &nested)
-		if resp.StatusCode == 401 || e.Code == 16 || nested.Code == 16 || ((resp.StatusCode == 400 || resp.StatusCode == 412) && bytes.Contains(body, []byte("authenticat"))) {
+		if resp.StatusCode == http.StatusUnauthorized || e.Code == grpcCodeUnauthenticated || nested.Code == grpcCodeUnauthenticated ||
+			((resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusPreconditionFailed) &&
+				bytes.Contains(body, []byte(authErrorFragment))) {
 			c.mu.Lock()
 			if token == c.token {
 				c.token = ""
@@ -599,9 +633,9 @@ type RangeResponse struct {
 
 func (c *EtcdCluster) CreateRequestKVGet(ctx context.Context, key, end string, limit, revision int64) (*http.Request, error) {
 	b := PackKeyRange(key, end)
-	b["limit"] = limit
-	b["revision"] = revision
-	return c.newRequest(ctx, "/v3/kv/range", b, false)
+	b[fieldLimit] = limit
+	b[fieldRevision] = revision
+	return c.newRequest(ctx, apiKVRange, b, false)
 }
 func (c *EtcdCluster) Range(ctx context.Context, key, end string, limit, revision int64) (res RangeResponse, err error) {
 	req, err := c.CreateRequestKVGet(ctx, key, end, limit, revision)
@@ -614,11 +648,11 @@ func (c *EtcdCluster) putRequest(ctx context.Context, key string, value []byte, 
 	if value == nil {
 		value = []byte{}
 	}
-	b := map[string]any{"key": []byte(key), "value": value, "prev_kv": prev, "ignore_value": ignoreValue, "ignore_lease": ignoreLease}
+	b := map[string]any{fieldKey: []byte(key), fieldValue: value, fieldPrevKV: prev, fieldIgnoreValue: ignoreValue, fieldIgnoreLease: ignoreLease}
 	if lease != 0 {
-		b["lease"] = lease
+		b[fieldLease] = lease
 	}
-	return c.newRequest(ctx, "/v3/kv/put", b, false)
+	return c.newRequest(ctx, apiKVPut, b, false)
 }
 func (c *EtcdCluster) CreateRequestKVSet(ctx context.Context, key string, value []byte, assignLease, prev, ignoreValue, ignoreLease bool) (*http.Request, error) {
 	var lease int64
@@ -639,8 +673,8 @@ func (c *EtcdCluster) Put(ctx context.Context, key string, value []byte, lease i
 }
 func (c *EtcdCluster) CreateRequestKVDel(ctx context.Context, key, end string, prev bool) (*http.Request, error) {
 	b := PackKeyRange(key, end)
-	b["prev_kv"] = prev
-	return c.newRequest(ctx, "/v3/kv/deleterange", b, false)
+	b[fieldPrevKV] = prev
+	return c.newRequest(ctx, apiKVDeleteRange, b, false)
 }
 func (c *EtcdCluster) Delete(ctx context.Context, key, end string, prev bool) error {
 	req, err := c.CreateRequestKVDel(ctx, key, end, prev)
@@ -652,11 +686,11 @@ func (c *EtcdCluster) Delete(ctx context.Context, key, end string, prev bool) er
 func (c *EtcdCluster) CreateRequestWatch(ctx context.Context, key, end string, revision int64, prev, progress bool) (*http.Request, error) {
 	b := PackKeyRange(key, end)
 	if revision != 0 {
-		b["start_revision"] = revision
+		b[fieldStartRevision] = revision
 	}
-	b["prev_kv"] = prev
-	b["progress_notify"] = progress
-	req, err := c.newRequest(ctx, "/v3/watch", map[string]any{"create_request": b}, false)
+	b[fieldPrevKV] = prev
+	b[fieldProgressNotify] = progress
+	req, err := c.newRequest(ctx, apiWatch, map[string]any{fieldCreateRequest: b}, false)
 	if req != nil {
 		req.Close = true
 	}
@@ -746,7 +780,7 @@ func (r *memberListResponse) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &response); err != nil {
 		return err
 	}
-	if len(response.Members) == 0 || string(response.Members) == "null" {
+	if len(response.Members) == 0 || string(response.Members) == jsonNull {
 		return fmt.Errorf("%w: missing members", errInvalidMemberResponse)
 	}
 	var members []struct{ ClientURLs json.RawMessage }
@@ -755,7 +789,7 @@ func (r *memberListResponse) UnmarshalJSON(data []byte) error {
 	}
 	var hosts []string
 	for _, member := range members {
-		if len(member.ClientURLs) == 0 || string(member.ClientURLs) == "null" {
+		if len(member.ClientURLs) == 0 || string(member.ClientURLs) == jsonNull {
 			continue
 		}
 		var urls []string
@@ -778,7 +812,7 @@ func (r *memberListResponse) UnmarshalJSON(data []byte) error {
 func (c *EtcdCluster) updateMembers(ctx context.Context) error {
 	cfg := c.configSnapshot()
 	var response memberListResponse
-	if err := c.call(ctx, "/v3/cluster/member/list", struct{}{}, &response); err != nil {
+	if err := c.call(ctx, apiMemberList, struct{}{}, &response); err != nil {
 		if errors.Is(err, errInvalidMemberResponse) {
 			c.clearMemberHosts(cfg)
 		}
@@ -818,7 +852,7 @@ func (c *EtcdCluster) startAuthentication(now time.Time) int {
 		var err error
 		if authenticate {
 			var response struct{ Token string }
-			err = c.call(c.ctx, "/v3/auth/authenticate", map[string]string{"name": name, "password": password}, &response)
+			err = c.call(c.ctx, apiAuthenticate, map[string]string{fieldUserName: name, fieldPassword: password}, &response)
 			if err == nil && response.Token == "" {
 				err = errors.New("empty etcd token")
 			}
@@ -830,14 +864,14 @@ func (c *EtcdCluster) startAuthentication(now time.Time) int {
 				c.mu.Unlock()
 			}
 		} else {
-			err = c.call(c.ctx, "/v3/auth/user/get", map[string]string{"name": name}, &struct{}{})
+			err = c.call(c.ctx, apiUserGet, map[string]string{fieldUserName: name}, &struct{}{})
 		}
 		c.mu.Lock()
 		c.authBusy = false
 		if err == nil {
-			c.nextAuth = time.Now().Add(2 * time.Minute)
+			c.nextAuth = time.Now().Add(authRefreshInterval)
 		} else {
-			c.nextAuth = time.Now().Add(3 * time.Second)
+			c.nextAuth = time.Now().Add(authRetryInterval)
 		}
 		c.mu.Unlock()
 		if err == nil {
@@ -902,12 +936,12 @@ func (c *EtcdCluster) requestLease(ctx context.Context, lease int64) (int64, int
 		ID, TTL json.Number
 		Result  *struct{ ID, TTL json.Number }
 	}
-	path := "/v3/lease/keepalive"
-	body := map[string]int64{"ID": lease}
+	path := apiLeaseKeepalive
+	body := map[string]int64{fieldLeaseID: lease}
 	if lease == 0 {
-		path = "/v3/lease/grant"
+		path = apiLeaseGrant
 		timeout := c.GetConfKeepaliveTimeout()
-		body["TTL"] = max(1, (int64(timeout)+int64(time.Second)-1)/int64(time.Second))
+		body[fieldLeaseTTL] = max(minLeaseTTLSeconds, (int64(timeout)+int64(time.Second)-1)/int64(time.Second))
 	}
 	if err := c.call(ctx, path, body, &response); err != nil {
 		return 0, 0, err
@@ -1036,15 +1070,15 @@ func (c *EtcdCluster) startDeletions() int {
 	for _, item := range pending {
 		go func() {
 			defer c.jobs.Done()
-			err := c.Delete(c.ctx, item.path, "+1", false)
-			if err != nil && strings.HasSuffix(err.Error(), "returned HTTP 404") {
+			err := c.Delete(c.ctx, item.path, RangeEndPrefix, false)
+			if err != nil && strings.HasSuffix(err.Error(), httpNotFoundSuffix) {
 				err = nil
 			}
 			c.mu.Lock()
 			if tries, ok := c.deletions[item.path]; ok && tries == item.tries {
 				maximum := c.keepaliveRetryTimes
 				if maximum == 0 {
-					maximum = 8
+					maximum = defaultRegistrationRetryCount
 				}
 				if err == nil || uint64(item.tries+1) > maximum {
 					delete(c.deletions, item.path)
@@ -1100,7 +1134,7 @@ func (c *EtcdCluster) Close(revoke bool) <-chan struct{} {
 		defer cancelRevoke()
 		var closeErr error
 		if revoke && lease != 0 {
-			closeErr = c.call(revokeCtx, "/v3/kv/lease/revoke", map[string]int64{"ID": lease}, &struct{}{})
+			closeErr = c.call(revokeCtx, apiLeaseRevoke, map[string]int64{fieldLeaseID: lease}, &struct{}{})
 		}
 		c.mu.Lock()
 		c.closeErr = closeErr
@@ -1171,7 +1205,7 @@ func (c *EtcdCluster) finishReset() {
 	c.closeErr = nil
 	c.cancelRevoke = nil
 	c.stats = EtcdClusterStats{}
-	c.keepaliveRetryTimes = 8
+	c.keepaliveRetryTimes = defaultRegistrationRetryCount
 	c.previousTimeout = false
 	if c.ownedClient {
 		c.client, _ = newHTTPClient(defaultEtcdConfig())

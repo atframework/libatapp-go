@@ -564,6 +564,29 @@ func TestConnectorCloseUnbindsConnectionHandles(t *testing.T) {
 	}
 }
 
+func TestCommandAddressPriority(t *testing.T) {
+	// Preserve the original address and choose the first candidate on ties.
+	for _, tt := range []struct {
+		name   string
+		listen []string
+		want   string
+	}{
+		{"empty", nil, ""},
+		{"dns fallback", []string{"other://a", "dns://b"}, "dns://b"},
+		{"ipv4 over dns", []string{"dns://a", "ipv4://b"}, "ipv4://b"},
+		{"ipv6 first", []string{"ipv4://a", "IPv6://b", "atcp://c"}, "IPv6://b"},
+		{"atcp first", []string{"atcp://a", "ipv6://b"}, "atcp://a"},
+		{"local first", []string{"atcp://a", "pipe://b", "unix://c"}, "pipe://b"},
+		{"unix over ipv6", []string{"ipv6://a", "unix://b"}, "unix://b"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := commandAddress(tt.listen); got != tt.want {
+				t.Fatalf("commandAddress(%q) = %q, want %q", tt.listen, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestMemoryChannelsAreExplicitlyUnsupported(t *testing.T) {
 	// mem/shm support is intentionally excluded until their lifecycle semantics are implemented.
 	protocols := (&ConnectorAtbus{}).GetSupportProtocols()

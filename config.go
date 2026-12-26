@@ -37,6 +37,14 @@ type LoadConfigOptions struct {
 // maxExpressionDepth is the maximum nesting depth to prevent infinite/circular expansion.
 const maxExpressionDepth = 32
 
+const (
+	expressionDollar    = '$'
+	expressionOpen      = string(expressionDollar) + "{"
+	escapedDollar       = "\\" + string(expressionDollar)
+	expressionDefault   = ":-"
+	expressionAlternate = ":+"
+)
+
 // expandBracedExpression expands a single ${...} block starting after the opening '${'.
 // Returns the expanded value and the number of bytes consumed (including the closing '}').
 func expandBracedExpression(input string, depth int) (string, int) {
@@ -46,10 +54,10 @@ func expandBracedExpression(input string, depth int) (string, int) {
 
 	for i < len(input) && braceDepth > 0 {
 		// Nested ${...} in variable name part
-		if i+1 < len(input) && input[i] == '$' && input[i+1] == '{' {
-			nested, consumed := expandBracedExpression(input[i+2:], depth+1)
+		if strings.HasPrefix(input[i:], expressionOpen) {
+			nested, consumed := expandBracedExpression(input[i+len(expressionOpen):], depth+1)
 			varName += nested
-			i += 2 + consumed
+			i += len(expressionOpen) + consumed
 			continue
 		}
 
@@ -68,17 +76,23 @@ func expandBracedExpression(input string, depth int) (string, int) {
 		}
 
 		// Check for :- or :+ operator
-		if input[i] == ':' && i+1 < len(input) && (input[i+1] == '-' || input[i+1] == '+') {
-			op := input[i+1]
-			i += 2 // skip ':' and '-' or '+'
+		var op string
+		switch {
+		case strings.HasPrefix(input[i:], expressionDefault):
+			op = expressionDefault
+		case strings.HasPrefix(input[i:], expressionAlternate):
+			op = expressionAlternate
+		}
+		if op != "" {
+			i += len(op)
 
 			// Collect the operand (which may contain nested expressions)
 			operand := ""
 			for i < len(input) && braceDepth > 0 {
-				if i+1 < len(input) && input[i] == '$' && input[i+1] == '{' {
-					nested, consumed := expandBracedExpression(input[i+2:], depth+1)
+				if strings.HasPrefix(input[i:], expressionOpen) {
+					nested, consumed := expandBracedExpression(input[i+len(expressionOpen):], depth+1)
 					operand += nested
-					i += 2 + consumed
+					i += len(expressionOpen) + consumed
 					continue
 				}
 				if input[i] == '{' {
@@ -97,9 +111,9 @@ func expandBracedExpression(input string, depth int) (string, int) {
 					i++
 					continue
 				}
-				if input[i] == '\\' && i+1 < len(input) && input[i+1] == '$' {
-					operand += "$"
-					i += 2
+				if strings.HasPrefix(input[i:], escapedDollar) {
+					operand += string(expressionDollar)
+					i += len(escapedDollar)
 					continue
 				}
 				operand += string(input[i])
@@ -109,7 +123,7 @@ func expandBracedExpression(input string, depth int) (string, int) {
 			expandedName := expandExpressionImpl(varName, depth+1)
 			envVal, exists := os.LookupEnv(expandedName)
 
-			if op == '-' {
+			if op == expressionDefault {
 				// ${VAR:-default}: use env value if set and non-empty, otherwise use default
 				if exists && envVal != "" {
 					return envVal, i
@@ -128,7 +142,7 @@ func expandBracedExpression(input string, depth int) (string, int) {
 	}
 
 	// No matching '}' found — return literal
-	return "${" + varName, i
+	return expressionOpen + varName, i
 }
 
 // expandExpressionImpl performs recursive expression expansion on the input string.
@@ -143,18 +157,18 @@ func expandExpressionImpl(input string, depth int) string {
 
 	for i < len(input) {
 		// Escaped dollar sign: \$ -> literal $
-		if input[i] == '\\' && i+1 < len(input) && input[i+1] == '$' {
-			result.WriteByte('$')
-			i += 2
+		if strings.HasPrefix(input[i:], escapedDollar) {
+			result.WriteByte(expressionDollar)
+			i += len(escapedDollar)
 			continue
 		}
 
-		if input[i] == '$' {
+		if input[i] == expressionDollar {
 			// Braced expression: ${...}
-			if i+1 < len(input) && input[i+1] == '{' {
-				expanded, consumed := expandBracedExpression(input[i+2:], depth)
+			if strings.HasPrefix(input[i:], expressionOpen) {
+				expanded, consumed := expandBracedExpression(input[i+len(expressionOpen):], depth)
 				result.WriteString(expanded)
-				i += 2 + consumed
+				i += len(expressionOpen) + consumed
 				continue
 			}
 
@@ -182,7 +196,7 @@ func expandExpressionImpl(input string, depth int) string {
 			}
 
 			// Lone '$' at end or followed by non-identifier char
-			result.WriteByte('$')
+			result.WriteByte(expressionDollar)
 			i++
 			continue
 		}
@@ -236,6 +250,14 @@ func skipSpace(str string) string {
 	return strings.TrimSpace(str)
 }
 
+const (
+	hexPrefix         = "0x"
+	hexPrefixUpper    = "0X"
+	octalPrefix       = "0o"
+	octalPrefixUpper  = "0O"
+	legacyOctalPrefix = "\\"
+)
+
 // pickNumber 解析数字并处理负数和十六进制、八进制等
 func pickNumber(str string, ignoreNegative bool) (int64, string, error) {
 	negative := false
@@ -245,12 +267,12 @@ func pickNumber(str string, ignoreNegative bool) (int64, string, error) {
 	}
 	base := uint64(10)
 	switch {
-	case strings.HasPrefix(str, "0x"), strings.HasPrefix(str, "0X"):
-		base, str = 16, str[2:]
-	case strings.HasPrefix(str, "0o"), strings.HasPrefix(str, "0O"):
-		base, str = 8, str[2:]
-	case strings.HasPrefix(str, "\\"):
-		base, str = 8, str[1:]
+	case strings.HasPrefix(str, hexPrefix), strings.HasPrefix(str, hexPrefixUpper):
+		base, str = 16, str[len(hexPrefix):]
+	case strings.HasPrefix(str, octalPrefix), strings.HasPrefix(str, octalPrefixUpper):
+		base, str = 8, str[len(octalPrefix):]
+	case strings.HasPrefix(str, legacyOctalPrefix):
+		base, str = 8, str[len(legacyOctalPrefix):]
 	}
 	var value uint64
 	i := 0
@@ -265,7 +287,7 @@ func pickNumber(str string, ignoreNegative bool) (int64, string, error) {
 		case c >= 'A' && c <= 'F':
 			digit = c - 'A' + 10
 		default:
-			digit = 255
+			digit = math.MaxUint8
 		}
 		if uint64(digit) >= base {
 			break
@@ -280,18 +302,64 @@ func pickNumber(str string, ignoreNegative bool) (int64, string, error) {
 	return int64(value), str, nil
 }
 
+const (
+	boolZero     = "0"
+	boolFalse    = "false"
+	boolNo       = "no"
+	boolDisable  = "disable"
+	boolDisabled = "disabled"
+)
+
 func pickBool(input string) bool {
 	if input == "" {
 		return false
 	}
 	value := strings.ToLower(input)
-	for _, negative := range []string{"0", "false", "no", "disable", "disabled"} {
+	for _, negative := range []string{boolZero, boolFalse, boolNo, boolDisable, boolDisabled} {
 		if strings.HasPrefix(negative, value) {
 			return false
 		}
 	}
 	return true
 }
+
+const (
+	unitSecondShort      = "s"
+	unitSecondAbbr       = "sec"
+	unitSecond           = "second"
+	unitSeconds          = "seconds"
+	unitMillisecondShort = "ms"
+	unitMillisecond      = "millisecond"
+	unitMilliseconds     = "milliseconds"
+	unitMicrosecondShort = "us"
+	unitMicrosecond      = "microsecond"
+	unitMicroseconds     = "microseconds"
+	unitNanosecondShort  = "ns"
+	unitNanosecond       = "nanosecond"
+	unitNanoseconds      = "nanoseconds"
+	unitMinuteShort      = "m"
+	unitMinute           = "minute"
+	unitMinutes          = "minutes"
+	unitHourShort        = "h"
+	unitHour             = "hour"
+	unitHours            = "hours"
+	unitDayShort         = "d"
+	unitDay              = "day"
+	unitDays             = "days"
+	unitWeekShort        = "w"
+	unitWeek             = "week"
+	unitWeeks            = "weeks"
+)
+
+const (
+	nanosPerSecond   = int64(time.Second)
+	microsPerSecond  = int64(time.Second / time.Microsecond)
+	millisPerSecond  = int64(time.Second / time.Millisecond)
+	secondsPerMinute = int64(time.Minute / time.Second)
+	secondsPerHour   = int64(time.Hour / time.Second)
+	secondsPerDay    = 24 * secondsPerHour
+	secondsPerWeek   = 7 * secondsPerDay
+)
 
 func pickDuration(value string) (*durationpb.Duration, error) {
 	orginValue := value
@@ -316,25 +384,25 @@ func pickDuration(value string) (*durationpb.Duration, error) {
 	switch unit {
 	case "":
 		duration.Seconds = tmVal
-	case "s", "sec", "second", "seconds":
+	case unitSecondShort, unitSecondAbbr, unitSecond, unitSeconds:
 		duration.Seconds = tmVal
-	case "ms", "millisecond", "milliseconds":
-		duration.Seconds = tmVal / 1000
-		duration.Nanos = int32((tmVal % 1000) * 1000000)
-	case "us", "microsecond", "microseconds":
-		duration.Seconds = tmVal / 1000000
-		duration.Nanos = int32((tmVal % 1000000) * 1000)
-	case "ns", "nanosecond", "nanoseconds":
-		duration.Seconds = tmVal / 1000000000
-		duration.Nanos = int32(tmVal % 1000000000)
-	case "m", "minute", "minutes":
-		duration.Seconds = tmVal * 60
-	case "h", "hour", "hours":
-		duration.Seconds = tmVal * 3600
-	case "d", "day", "days":
-		duration.Seconds = tmVal * 3600 * 24
-	case "w", "week", "weeks":
-		duration.Seconds = tmVal * 3600 * 24 * 7
+	case unitMillisecondShort, unitMillisecond, unitMilliseconds:
+		duration.Seconds = tmVal / millisPerSecond
+		duration.Nanos = int32((tmVal % millisPerSecond) * int64(time.Millisecond))
+	case unitMicrosecondShort, unitMicrosecond, unitMicroseconds:
+		duration.Seconds = tmVal / microsPerSecond
+		duration.Nanos = int32((tmVal % microsPerSecond) * int64(time.Microsecond))
+	case unitNanosecondShort, unitNanosecond, unitNanoseconds:
+		duration.Seconds = tmVal / nanosPerSecond
+		duration.Nanos = int32(tmVal % nanosPerSecond)
+	case unitMinuteShort, unitMinute, unitMinutes:
+		duration.Seconds = tmVal * secondsPerMinute
+	case unitHourShort, unitHour, unitHours:
+		duration.Seconds = tmVal * secondsPerHour
+	case unitDayShort, unitDay, unitDays:
+		duration.Seconds = tmVal * secondsPerDay
+	case unitWeekShort, unitWeek, unitWeeks:
+		duration.Seconds = tmVal * secondsPerWeek
 	default:
 		return nil, fmt.Errorf("pickDuration unsupported orginValue: %s", orginValue)
 	}
@@ -342,7 +410,14 @@ func pickDuration(value string) (*durationpb.Duration, error) {
 	return &duration, nil
 }
 
-// pickDuration 解析字符串并填充到 protobuf 的 Duration 结构
+const (
+	sizeBytesSuffix   = "b"
+	sizeBinarySuffix  = "ib"
+	sizeUnitPrefixes  = "kmgtp"
+	sizeExponentShift = 10
+)
+
+// pickSize accepts both KB and KiB as binary multiples.
 func pickSize(value string) (uint64, error) {
 	// 去除空格
 	value = skipSpace(value)
@@ -360,19 +435,21 @@ func pickSize(value string) (uint64, error) {
 	// 解析单位
 	unit := strings.ToLower(value)
 
-	if unit == "" || unit == "b" {
+	if unit == "" || unit == sizeBytesSuffix {
 		return uint64(baseVal), nil
 	}
-	exponent := strings.IndexByte("kmgtp", unit[0]) + 1
-	if exponent == 0 || (len(unit) > 1 && unit[1:] != "b" && unit[1:] != "ib") {
+	exponent := strings.IndexByte(sizeUnitPrefixes, unit[0]) + 1
+	if exponent == 0 || (len(unit) > 1 && unit[1:] != sizeBytesSuffix && unit[1:] != sizeBinarySuffix) {
 		return 0, fmt.Errorf("unsupported size unit %q", unit)
 	}
-	shift := uint(10 * exponent)
+	shift := uint(sizeExponentShift * exponent)
 	if uint64(baseVal) > math.MaxUint64>>shift {
 		return math.MaxUint64, nil
 	}
 	return uint64(baseVal) << shift, nil
 }
+
+const timestampWithZoneLayout = time.DateTime + "Z07:00"
 
 // pickTimestamp 解析时间字符串并填充到 protobuf 的 Timestamp 结构
 func pickTimestamp(value string) (*timestamppb.Timestamp, error) {
@@ -384,7 +461,7 @@ func pickTimestamp(value string) (*timestamppb.Timestamp, error) {
 	if err != nil {
 		t, err = time.Parse(time.DateTime, value)
 		if err != nil {
-			t, err = time.Parse("2006-01-02 15:04:05Z07:00", value)
+			t, err = time.Parse(timestampWithZoneLayout, value)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse timestamp: %v", err)
 			}
@@ -521,10 +598,12 @@ const (
 	CMDSPLIT
 )
 
+const byteValueCount = math.MaxUint8 + 1
+
 // 字符映射数组，最大256个字符
 var (
-	mapValue   [256]int
-	transValue [256]rune
+	mapValue   [byteValueCount]int
+	transValue [byteValueCount]rune
 )
 
 func createEmptyMapKey(fd protoreflect.FieldDescriptor) protoreflect.Value {
@@ -572,7 +651,7 @@ func initCharSet() {
 	mapValue[';'] = CMDSPLIT
 
 	// 初始化转义字符
-	for i := 0; i < 256; i++ {
+	for i := 0; i < byteValueCount; i++ {
 		transValue[i] = rune(i)
 	}
 
@@ -671,10 +750,10 @@ func parseStringToYamlData(stringValue string, fd protoreflect.FieldDescriptor, 
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind:
 		var v int64
 		var err error
-		if strings.HasPrefix(stringValue, "0x") || strings.HasPrefix(stringValue, "0X") {
-			v, err = strconv.ParseInt(stringValue[2:], 16, 32)
-		} else if strings.HasPrefix(stringValue, "0o") || strings.HasPrefix(stringValue, "0O") {
-			v, err = strconv.ParseInt(stringValue[2:], 8, 32)
+		if strings.HasPrefix(stringValue, hexPrefix) || strings.HasPrefix(stringValue, hexPrefixUpper) {
+			v, err = strconv.ParseInt(stringValue[len(hexPrefix):], 16, 32)
+		} else if strings.HasPrefix(stringValue, octalPrefix) || strings.HasPrefix(stringValue, octalPrefixUpper) {
+			v, err = strconv.ParseInt(stringValue[len(octalPrefix):], 8, 32)
 		} else {
 			v, err = strconv.ParseInt(stringValue, 10, 32)
 		}
@@ -685,10 +764,10 @@ func parseStringToYamlData(stringValue string, fd protoreflect.FieldDescriptor, 
 	case protoreflect.Int64Kind, protoreflect.Sint64Kind:
 		var v int64
 		var err error
-		if strings.HasPrefix(stringValue, "0x") || strings.HasPrefix(stringValue, "0X") {
-			v, err = strconv.ParseInt(stringValue[2:], 16, 64)
-		} else if strings.HasPrefix(stringValue, "0o") || strings.HasPrefix(stringValue, "0O") {
-			v, err = strconv.ParseInt(stringValue[2:], 8, 64)
+		if strings.HasPrefix(stringValue, hexPrefix) || strings.HasPrefix(stringValue, hexPrefixUpper) {
+			v, err = strconv.ParseInt(stringValue[len(hexPrefix):], 16, 64)
+		} else if strings.HasPrefix(stringValue, octalPrefix) || strings.HasPrefix(stringValue, octalPrefixUpper) {
+			v, err = strconv.ParseInt(stringValue[len(octalPrefix):], 8, 64)
 		} else {
 			v, err = strconv.ParseInt(stringValue, 10, 64)
 		}
@@ -699,10 +778,10 @@ func parseStringToYamlData(stringValue string, fd protoreflect.FieldDescriptor, 
 	case protoreflect.Uint32Kind:
 		var v uint64
 		var err error
-		if strings.HasPrefix(stringValue, "0x") || strings.HasPrefix(stringValue, "0X") {
-			v, err = strconv.ParseUint(stringValue[2:], 16, 32)
-		} else if strings.HasPrefix(stringValue, "0o") || strings.HasPrefix(stringValue, "0O") {
-			v, err = strconv.ParseUint(stringValue[2:], 8, 32)
+		if strings.HasPrefix(stringValue, hexPrefix) || strings.HasPrefix(stringValue, hexPrefixUpper) {
+			v, err = strconv.ParseUint(stringValue[len(hexPrefix):], 16, 32)
+		} else if strings.HasPrefix(stringValue, octalPrefix) || strings.HasPrefix(stringValue, octalPrefixUpper) {
+			v, err = strconv.ParseUint(stringValue[len(octalPrefix):], 8, 32)
 		} else {
 			v, err = strconv.ParseUint(stringValue, 10, 32)
 		}
@@ -713,10 +792,10 @@ func parseStringToYamlData(stringValue string, fd protoreflect.FieldDescriptor, 
 	case protoreflect.Uint64Kind:
 		var v uint64
 		var err error
-		if strings.HasPrefix(stringValue, "0x") || strings.HasPrefix(stringValue, "0X") {
-			v, err = strconv.ParseUint(stringValue[2:], 16, 64)
-		} else if strings.HasPrefix(stringValue, "0o") || strings.HasPrefix(stringValue, "0O") {
-			v, err = strconv.ParseUint(stringValue[2:], 8, 64)
+		if strings.HasPrefix(stringValue, hexPrefix) || strings.HasPrefix(stringValue, hexPrefixUpper) {
+			v, err = strconv.ParseUint(stringValue[len(hexPrefix):], 16, 64)
+		} else if strings.HasPrefix(stringValue, octalPrefix) || strings.HasPrefix(stringValue, octalPrefixUpper) {
+			v, err = strconv.ParseUint(stringValue[len(octalPrefix):], 8, 64)
 		} else {
 			v, err = strconv.ParseUint(stringValue, 10, 64)
 		}
@@ -776,17 +855,19 @@ func convertToInt64(data interface{}) (int64, error) {
 		return value, nil
 	}
 	if v, ok := data.(*timestamppb.Timestamp); ok {
-		return v.Seconds*1000000000 + int64(v.Nanos), nil
+		return v.Seconds*nanosPerSecond + int64(v.Nanos), nil
 	}
 	if v, ok := data.(*durationpb.Duration); ok {
-		return v.Seconds*1000000000 + int64(v.Nanos), nil
+		return v.Seconds*nanosPerSecond + int64(v.Nanos), nil
 	}
 	return 0, fmt.Errorf("convertToInt64 failed Type not found: %T", data)
 }
 
+const invalidListIndex = -1
+
 func tryLoadListIndex(data interface{}) int {
 	if data == nil {
-		return -1
+		return invalidListIndex
 	}
 
 	switch reflect.ValueOf(data).Kind() {
@@ -805,16 +886,16 @@ func tryLoadListIndex(data interface{}) int {
 	case reflect.String:
 		strValue := reflect.ValueOf(data).String()
 		if strValue == "" {
-			return -1
+			return invalidListIndex
 		}
 		value, _, err := pickNumber(reflect.ValueOf(data).String(), false)
 		if err != nil {
-			return -1
+			return invalidListIndex
 		}
 
 		return int(value)
 	}
-	return -1
+	return invalidListIndex
 }
 
 func checkMinMax(yamlData interface{}, minData interface{}, maxData interface{}) (interface{}, error) {
@@ -1335,7 +1416,7 @@ func ParsePlainMessage(yamlData map[string]interface{}, msg proto.Message, logge
 								return err
 							}
 						} else {
-							logger.LogWarn("ParseMessage message field not found, use default", "field", fieldName)
+							logger.LogWarn("ParseMessage message field not found, use default", logFieldField, fieldName)
 							if err := ParsePlainMessage(nil, msg.ProtoReflect().Mutable(fd).Message().Interface(), logger); err != nil {
 								return err
 							}
@@ -1351,7 +1432,7 @@ func ParsePlainMessage(yamlData map[string]interface{}, msg proto.Message, logge
 			ok := false
 			fieldData, ok = yamlData[fieldName]
 			if !ok {
-				logger.LogWarn("ParseMessage field not found, use default", "field", fieldName)
+				logger.LogWarn("ParseMessage field not found, use default", logFieldField, fieldName)
 			}
 		}
 		value, err := parseField(fieldData, fd, logger)
@@ -1629,7 +1710,7 @@ func LoadConfigFromOriginData(originData interface{}, prefixPath string, configP
 	loadOptions *LoadConfigOptions, dumpExistedSet *ConfigExistedIndex, existedSetPrefix string,
 ) (err error) {
 	parent := originData
-	pathParts := strings.Split(prefixPath, ".")
+	pathParts := strings.Split(prefixPath, configPathSeparator)
 	for i, pathPart := range pathParts {
 		trimPart := strings.TrimSpace(pathPart)
 		if trimPart == "" {
@@ -1669,11 +1750,11 @@ func LoadConfigFromOriginData(originData interface{}, prefixPath string, configP
 	}
 
 	if err != nil {
-		logger.LogError("load prefixPath failed", "err", err)
+		logger.LogError("load prefixPath failed", logFieldErr, err)
 		// 使用初始值初始化
 		parseErr := LoadDefaultConfigMessageFields(configPb, logger, dumpExistedSet, existedSetPrefix)
 		if parseErr != nil {
-			logger.LogError("LoadDefaultConfigMessageFields failed", "err", parseErr)
+			logger.LogError("LoadDefaultConfigMessageFields failed", logFieldErr, parseErr)
 		}
 		return
 	}

@@ -7,7 +7,7 @@ import (
 	"github.com/atframework/libatapp-go/connectors"
 	"github.com/atframework/libatapp-go/etcdcli"
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
-	"github.com/atframework/libatapp-go/types"
+	libatapp_types "github.com/atframework/libatapp-go/types"
 	bt "github.com/atframework/libatbus-go/types"
 	"google.golang.org/protobuf/proto"
 )
@@ -15,40 +15,51 @@ import (
 func (app *AppInstance) GetBusInheritedLabelsHash() uint64 {
 	return app.runtimeConfig().inheritedLabelsHash
 }
+
 func (app *AppInstance) GetAtbusConnector() *connectors.ConnectorAtbus { return &app.transport.bus }
+
 func (app *AppInstance) GetLoopbackConnector() *connectors.ConnectorLoopback {
 	return &app.transport.loop
 }
+
 func (app *AppInstance) GetGlobalDiscovery() *etcdcli.EtcdDiscoverySet {
 	return app.discovery.GetGlobalDiscoverySet()
 }
+
 func (app *AppInstance) GetTopologyRegistry() bt.TopologyRegistry {
 	return app.transport.bus.GetTopologyRegistry()
 }
+
 func (app *AppInstance) GetTopologyPeer(id uint64) bt.TopologyPeer {
 	if r := app.GetTopologyRegistry(); r != nil {
 		return r.GetPeer(bt.BusIdType(id))
 	}
 	return nil
 }
+
 func (app *AppInstance) GetTopologyRelation(id uint64) (bt.TopologyRelationType, bt.TopologyPeer) {
 	if r := app.GetTopologyRegistry(); r != nil {
 		return r.GetRelation(bt.BusIdType(app.GetId()), bt.BusIdType(id))
 	}
 	return bt.TopologyRelationType_Invalid, nil
 }
+
 func (app *AppInstance) GetTopologyPolicyRule() bt.TopologyPolicyRule {
 	return app.transport.bus.GetTopologyPolicyRule()
 }
+
 func (app *AppInstance) EnableFallbackToAtbusConnector() {
 	app.SetFlag(libatapp_types.AppFlagDisableAtbusFallback, false)
 }
+
 func (app *AppInstance) DisableFallbackToAtbusConnector() {
 	app.SetFlag(libatapp_types.AppFlagDisableAtbusFallback, true)
 }
+
 func (app *AppInstance) IsFallbackToAtbusConnectorEnabled() bool {
 	return !app.CheckFlag(libatapp_types.AppFlagDisableAtbusFallback)
 }
+
 func (app *AppInstance) GetAddressType(addr string) connectors.AddressType {
 	scheme, _, _ := strings.Cut(addr, ":")
 	t := &app.transport
@@ -152,24 +163,24 @@ func (app *AppInstance) updateDiscovery(editMetadata func(*pb.AtappMetadata), ed
 // OpenEtcdLogger loads the first category of atapp.etcd.log for one cluster.
 func (app *AppInstance) OpenEtcdLogger() (*log.Logger, string, func(), error) {
 	var cfg pb.AtappLog
-	if err := app.LoadLogConfigByPath(&cfg, "atapp.etcd.log", "ATAPP_ETCD_LOG", nil, ""); err != nil {
+	if err := app.LoadLogConfigByPath(&cfg, configEtcdLogPath, envEtcdLogPrefix, nil, ""); err != nil {
 		return nil, "", nil, err
 	}
 	if len(cfg.Category) == 0 {
 		return nil, "", nil, nil
 	}
 	level := cfg.Level
-	cfg.Level = "debug"
+	cfg.Level = libatapp_types.LogLevelDebug
 	cfg.Category = cfg.Category[:1]
 	cat := cfg.Category[0]
 	cat.Index = 0
 	for _, sink := range cat.Sink {
 		filter := sink.MutableLevel()
 		if filter.Min == "" {
-			filter.Min = "debug"
+			filter.Min = libatapp_types.LogLevelDebug
 		}
 		if filter.Max == "" {
-			filter.Max = "fatal"
+			filter.Max = libatapp_types.LogLevelFatal
 		}
 	}
 	appLog, err := app.InitLog(&cfg)

@@ -48,7 +48,8 @@ func (app *AppInstance) SendMessageByConsistentHashString(key string, msg *Messa
 	return app.SendMessageByConsistentHash([]byte(key), msg, rule, set)
 }
 func (app *AppInstance) SendMessageByConsistentHashUint64(key uint64, msg *Message, rule *pb.AtappMetadata, set *EtcdDiscoverySet) error {
-	var data [8]byte
+	const routingKeyBytes = 8
+	var data [routingKeyBytes]byte
 	binary.LittleEndian.PutUint64(data[:], key)
 	return app.SendMessageByConsistentHash(data[:], msg, rule, set)
 }

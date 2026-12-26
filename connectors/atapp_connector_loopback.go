@@ -9,6 +9,8 @@ import (
 	types "github.com/atframework/libatapp-go/types"
 )
 
+const defaultLoopbackBatchSize = 1000
+
 type ConnectorLoopback struct {
 	mu                        sync.Mutex
 	handles                   map[*ConnectionHandle]struct{}
@@ -19,9 +21,9 @@ type ConnectorLoopback struct {
 	completed                 atomic.Int64 // Completed callbacks not yet removed from the queue.
 }
 
-func (*ConnectorLoopback) Name() string                    { return "atapp::connector.loopback" }
+func (*ConnectorLoopback) Name() string                    { return connectorNameLoopback }
 func (c *ConnectorLoopback) OnStartListen(string) Code     { return OK }
-func (c *ConnectorLoopback) GetSupportProtocols() []string { return []string{"loopback"} }
+func (c *ConnectorLoopback) GetSupportProtocols() []string { return []string{SchemeLoopback} }
 func (c *ConnectorLoopback) OnStartConnect(_ *etcdcli.EtcdDiscoveryNode, _ *Endpoint, _ string, h *ConnectionHandle) (Code, bool) {
 	if h == nil {
 		return OK, false
@@ -94,7 +96,7 @@ func (c *ConnectorLoopback) Process(maxCount int, fn func(types.Message)) int {
 		return 0
 	}
 	if maxCount <= 0 {
-		maxCount = 1000
+		maxCount = defaultLoopbackBatchSize
 	}
 	// Keep the original prefix stable while callbacks and concurrent senders append to the tail.
 	batch := c.queue[:min(len(c.queue), maxCount)]
@@ -127,6 +129,7 @@ func (c *ConnectorLoopback) Process(maxCount int, fn func(types.Message)) int {
 	}
 	return n
 }
+
 func (c *ConnectorLoopback) Close() {
 	c.mu.Lock()
 	c.closed.Store(true)

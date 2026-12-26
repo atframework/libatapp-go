@@ -6,6 +6,8 @@ import (
 	"unicode"
 )
 
+const idSegmentSeparator = '.'
+
 // SplitIdsByString splits a dot-separated string of numbers into a slice of uint64.
 // For example, "8.8.8.8" -> [8, 8, 8, 8], "1.2.3.4" -> [1, 2, 3, 4].
 func SplitIdsByString(in string) []uint64 {
@@ -14,7 +16,7 @@ func SplitIdsByString(in string) []uint64 {
 	}
 
 	var out []uint64
-	for _, part := range strings.Split(in, ".") {
+	for _, part := range strings.Split(in, string(idSegmentSeparator)) {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -44,7 +46,7 @@ func ConvertAppIdByString(idIn string, mask string) uint64 {
 	idInIsNumber := true
 	if len(mask) > 0 {
 		for _, ch := range idIn {
-			if ch == '.' {
+			if ch == idSegmentSeparator {
 				idInIsNumber = false
 				break
 			}
@@ -71,7 +73,7 @@ func ConvertAppIdByString(idIn string, mask string) uint64 {
 func ConvertAppIdToString(idIn uint64, mask []uint64, hex bool) string {
 	if len(mask) == 0 {
 		if hex {
-			return "0x" + strconv.FormatUint(idIn, 16)
+			return hexPrefix + strconv.FormatUint(idIn, 16)
 		}
 		return strconv.FormatUint(idIn, 10)
 	}
@@ -85,10 +87,10 @@ func ConvertAppIdToString(idIn uint64, mask []uint64, hex bool) string {
 	var sb strings.Builder
 	for i, v := range ids {
 		if i > 0 {
-			sb.WriteByte('.')
+			sb.WriteByte(idSegmentSeparator)
 		}
 		if hex {
-			sb.WriteString("0x")
+			sb.WriteString(hexPrefix)
 			sb.WriteString(strconv.FormatUint(v, 16))
 		} else {
 			sb.WriteString(strconv.FormatUint(v, 10))
@@ -100,8 +102,8 @@ func ConvertAppIdToString(idIn uint64, mask []uint64, hex bool) string {
 // parseIdNumber parses a numeric string to uint64, supporting 0x/0X hex prefix.
 func parseIdNumber(s string) uint64 {
 	s = strings.TrimLeftFunc(s, unicode.IsSpace)
-	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
-		val, err := strconv.ParseUint(s[2:], 16, 64)
+	if strings.HasPrefix(s, hexPrefix) || strings.HasPrefix(s, hexPrefixUpper) {
+		val, err := strconv.ParseUint(s[len(hexPrefix):], 16, 64)
 		if err != nil {
 			return 0
 		}

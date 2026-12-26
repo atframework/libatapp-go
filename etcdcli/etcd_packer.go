@@ -5,8 +5,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+)
+
+const (
+	jsonObjectText     = "[object object]"
+	jsonArrayText      = "[object array]"
+	jsonFloatPrecision = 6
+	jsonFloatMarkers   = ".eE"
 )
 
 type EtcdResponseHeader struct {
@@ -44,15 +52,15 @@ func UnpackToString(raw json.RawMessage) string {
 	}
 	switch x := v.(type) {
 	case map[string]any:
-		return "[object object]"
+		return jsonObjectText
 	case []any:
-		return "[object array]"
+		return jsonArrayText
 	case nil:
-		return "null"
+		return jsonNull
 	case json.Number:
-		if strings.ContainsAny(x.String(), ".eE") {
+		if strings.ContainsAny(x.String(), jsonFloatMarkers) {
 			if n, e := x.Float64(); e == nil {
-				return strconv.FormatFloat(n, 'g', 6, 64)
+				return strconv.FormatFloat(n, 'g', jsonFloatPrecision, 64)
 			}
 		}
 		return x.String()
@@ -89,7 +97,7 @@ func UnpackUint64(obj map[string]json.RawMessage, key string) uint64 {
 	return v
 }
 func UnpackBool(obj map[string]json.RawMessage, key string) bool {
-	if bytes.Equal(obj[key], []byte("true")) {
+	if bytes.Equal(obj[key], []byte(jsonTrue)) {
 		return true
 	}
 	return UnpackInt64(obj, key) != 0 || UnpackUint64(obj, key) != 0
@@ -99,7 +107,12 @@ func (h *EtcdResponseHeader) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
-	*h = EtcdResponseHeader{ClusterID: UnpackUint64(obj, "cluster_id"), MemberID: UnpackUint64(obj, "member_id"), Revision: UnpackInt64(obj, "revision"), RaftTerm: UnpackUint64(obj, "raft_term")}
+	*h = EtcdResponseHeader{
+		ClusterID: UnpackUint64(obj, fieldClusterID),
+		MemberID:  UnpackUint64(obj, fieldMemberID),
+		Revision:  UnpackInt64(obj, fieldRevision),
+		RaftTerm:  UnpackUint64(obj, fieldRaftTerm),
+	}
 	return nil
 }
 func (h EtcdResponseHeader) MarshalJSON() ([]byte, error) {
@@ -115,14 +128,14 @@ func (k *EtcdKeyValue) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
-	k.CreateRevision = UnpackInt64(obj, "create_revision")
-	k.ModRevision = UnpackInt64(obj, "mod_revision")
-	k.Version = UnpackInt64(obj, "version")
-	k.Lease = UnpackInt64(obj, "lease")
-	if key, ok := UnpackBase64(obj, "key"); ok {
+	k.CreateRevision = UnpackInt64(obj, fieldCreateRevision)
+	k.ModRevision = UnpackInt64(obj, fieldModRevision)
+	k.Version = UnpackInt64(obj, fieldVersion)
+	k.Lease = UnpackInt64(obj, fieldLease)
+	if key, ok := UnpackBase64(obj, fieldKey); ok {
 		k.Key = key
 	}
-	if value, ok := UnpackBase64(obj, "value"); ok {
+	if value, ok := UnpackBase64(obj, fieldValue); ok {
 		k.Value = value
 	}
 	return nil
@@ -152,9 +165,9 @@ func (t *EtcdWatchEvent) UnmarshalJSON(b []byte) error {
 			return err
 		}
 		switch {
-		case strings.EqualFold(name, "DELETE"):
+		case strings.EqualFold(name, watchEventDelete):
 			*t = WatchDelete
-		case strings.EqualFold(name, "PUT"):
+		case strings.EqualFold(name, watchEventPut):
 			*t = WatchPut
 		default:
 			return fmt.Errorf("unknown etcd event %q", name)
@@ -165,7 +178,7 @@ func (t *EtcdWatchEvent) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &n); err != nil {
 		return err
 	}
-	if n == 0 {
+	if n == int(WatchPut) {
 		*t = WatchPut
 	} else {
 		*t = WatchDelete
@@ -198,7 +211,7 @@ func (w *WatchResponse) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &wire); err != nil {
 		return err
 	}
-	if len(wire.Result) > 0 && !bytes.Equal(wire.Result, []byte("null")) {
+	if len(wire.Result) > 0 && !bytes.Equal(wire.Result, []byte(jsonNull)) {
 		b = wire.Result
 		if err := json.Unmarshal(b, &wire); err != nil {
 			return err
@@ -219,14 +232,14 @@ func (w *WatchResponse) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// RangeEnd implements etcd_packer's "+1" prefix calculation. For an all-FF
+// RangeEnd implements etcd_packer's RangeEndPrefix prefix calculation. For an all-FF
 // key the reference assigns a NUL-terminated empty string and omits range_end.
 func RangeEnd(key, end string) []byte {
-	if end != "+1" {
+	if end != RangeEndPrefix {
 		return []byte(end)
 	}
 	for i := len(key) - 1; i >= 0; i-- {
-		if key[i] != 0xff {
+		if key[i] != math.MaxUint8 {
 			out := []byte(key[:i+1])
 			out[i]++
 			return out
@@ -238,10 +251,10 @@ func RangeEnd(key, end string) []byte {
 func PackKeyRange(key, end string) map[string]any {
 	m := map[string]any{}
 	if key != "" {
-		m["key"] = []byte(key)
+		m[fieldKey] = []byte(key)
 	}
 	if upper := RangeEnd(key, end); len(upper) > 0 {
-		m["range_end"] = upper
+		m[fieldRangeEnd] = upper
 	}
 	return m
 }

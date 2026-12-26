@@ -14,6 +14,11 @@ import (
 	ec "github.com/atframework/libatbus-go/error_code"
 )
 
+const (
+	defaultEndpointGCTimeout = 60 * time.Second
+	fallbackMessageTimeout   = 5 * time.Second
+)
+
 type Code = types.ErrorType
 
 const (
@@ -201,7 +206,7 @@ type Endpoint struct {
 }
 
 func NewEndpoint(timeout time.Duration, maxBytes, maxCount uint64, response func(types.Message, Code), wakers ...*EndpointWaker) *Endpoint {
-	e := &Endpoint{timeout: timeout, gcTimeout: 60 * time.Second, maxBytes: maxBytes, maxCount: maxCount, response: response}
+	e := &Endpoint{timeout: timeout, gcTimeout: defaultEndpointGCTimeout, maxBytes: maxBytes, maxCount: maxCount, response: response}
 	if len(wakers) != 0 {
 		e.waker = wakers[0]
 	}
@@ -215,12 +220,12 @@ func (e *Endpoint) ReloadLimits(cfg *pb.AtappConfigure) time.Duration {
 	e.maxBytes, e.maxCount = cfg.GetBus().GetSendBufferSize(), cfg.GetBus().GetSendBufferNumber()
 	e.timeout = cfg.GetTimer().GetMessageTimeout().AsDuration()
 	if e.timeout <= 0 {
-		e.timeout = 5 * time.Second
+		e.timeout = fallbackMessageTimeout
 	}
 	gc := cfg.GetTimer().GetEndpointGcTimeout()
 	e.gcTimeout = gc.AsDuration()
 	if gc == nil || e.gcTimeout < 0 {
-		e.gcTimeout = 60 * time.Second
+		e.gcTimeout = defaultEndpointGCTimeout
 	}
 	return e.gcTimeout
 }

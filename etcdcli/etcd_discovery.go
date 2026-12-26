@@ -39,7 +39,7 @@ type EtcdDiscoveryNode struct {
 	info      *pb.AtappDiscovery
 	version   EtcdDataVersion
 	contextID uint64
-	nameHash  [2]uint64
+	nameHash  [hashWordCount]uint64
 	ingress   int
 	gateways  []*pb.AtappGateway
 	withdrawn bool
@@ -224,12 +224,12 @@ const (
 
 type NodeHash struct {
 	Node     *EtcdDiscoveryNode
-	HashCode [2]uint64
+	HashCode [hashWordCount]uint64
 }
 type discoveryEntry struct {
 	node     *EtcdDiscoveryNode
 	info     *pb.AtappDiscovery
-	nameHash [2]uint64
+	nameHash [hashWordCount]uint64
 }
 type discoveryIndex struct {
 	rule          *pb.AtappMetadata
@@ -248,15 +248,24 @@ type EtcdDiscoverySet struct {
 // HashSeed is libatapp's default LIBATAPP_MACRO_HASH_MAGIC_NUMBER.
 const HashSeed = 0x01000193
 
-func hash(data []byte, seed uint32) [2]uint64 {
+const (
+	hashHighWord = iota
+	hashLowWord
+	hashWordCount
+)
+
+// Changing the number of points remaps keys across the discovery ring.
+const hashPointsPerNode = 80
+
+func hash(data []byte, seed uint32) [hashWordCount]uint64 {
 	h := xxh3.Hash128Seed(data, uint64(seed))
-	return [2]uint64{h.Hi, h.Lo}
+	return [hashWordCount]uint64{h.Hi, h.Lo}
 }
-func hashCompare(a, b [2]uint64) int {
-	if c := cmp.Compare(a[0], b[0]); c != 0 {
+func hashCompare(a, b [hashWordCount]uint64) int {
+	if c := cmp.Compare(a[hashHighWord], b[hashHighWord]); c != 0 {
 		return c
 	}
-	return cmp.Compare(a[1], b[1])
+	return cmp.Compare(a[hashLowWord], b[hashLowWord])
 }
 func (s *EtcdDiscoverySet) GetNodeByID(id uint64) *EtcdDiscoveryNode {
 	s.mu.RLock()
@@ -447,13 +456,13 @@ func (idx *discoveryIndex) buildRing() {
 	if idx.ring != nil {
 		return
 	}
-	idx.ring = make([]NodeHash, 0, len(idx.nodes)*80)
+	idx.ring = make([]NodeHash, 0, len(idx.nodes)*hashPointsPerNode)
 	for _, e := range idx.nodes {
 		key := []byte(e.info.Name)
 		if len(key) == 0 {
 			key = idBytes(e.info.Id)
 		}
-		for seed := uint32(0); seed < 80; seed++ {
+		for seed := uint32(0); seed < hashPointsPerNode; seed++ {
 			idx.ring = append(idx.ring, NodeHash{e.node, hash(key, seed)})
 		}
 	}
@@ -552,7 +561,7 @@ func (s *EtcdDiscoverySet) GetNodeByConsistentHashString(key string, rule *pb.At
 	return s.GetNodeByConsistentHash([]byte(key), rule)
 }
 
-func (n *EtcdDiscoveryNode) GetNameHash() [2]uint64 {
+func (n *EtcdDiscoveryNode) GetNameHash() [hashWordCount]uint64 {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	return n.nameHash

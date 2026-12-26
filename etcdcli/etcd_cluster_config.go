@@ -10,6 +10,23 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+// Direct construction and Reset follow the C++ client defaults. The app
+// configuration loader can supply different values from the proto options.
+const (
+	defaultMemberUpdateInterval      = 5 * time.Minute
+	defaultMemberRetryInterval       = time.Minute
+	defaultLeaseTimeout              = 16 * time.Second
+	defaultLeaseRefreshInterval      = 5 * time.Second
+	defaultRegistrationRetryInterval = 3 * time.Second
+	defaultRegistrationRetryCount    = 8
+)
+
+const (
+	defaultRequestTimeout     = 10 * time.Second
+	defaultInitRequestTimeout = 3 * time.Second
+	defaultConnectTimeout     = 5 * time.Second
+)
+
 func (c *EtcdCluster) changeConfig(update func(*pb.AtappEtcd)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -78,7 +95,7 @@ func (c *EtcdCluster) ResolveReady() {
 	c.ready = true
 }
 func (c *EtcdCluster) GetConfEtcdMembersUpdateInterval() time.Duration {
-	return duration(c.configSnapshot().GetCluster().GetUpdateInterval().AsDuration(), 5*time.Minute)
+	return duration(c.configSnapshot().GetCluster().GetUpdateInterval().AsDuration(), defaultMemberUpdateInterval)
 }
 func (c *EtcdCluster) SetConfEtcdMembersUpdateInterval(v time.Duration) {
 	c.changeConfig(func(cfg *pb.AtappEtcd) { cfg.MutableCluster().UpdateInterval = durationpb.New(v) })
@@ -87,7 +104,7 @@ func (c *EtcdCluster) SetConfEtcdMembersUpdateIntervalMin(v int64) {
 	c.SetConfEtcdMembersUpdateInterval(time.Duration(v) * time.Minute)
 }
 func (c *EtcdCluster) GetConfEtcdMembersRetryInterval() time.Duration {
-	return duration(c.configSnapshot().GetCluster().GetRetryInterval().AsDuration(), time.Minute)
+	return duration(c.configSnapshot().GetCluster().GetRetryInterval().AsDuration(), defaultMemberRetryInterval)
 }
 func (c *EtcdCluster) SetConfEtcdMembersRetryInterval(v time.Duration) {
 	c.changeConfig(func(cfg *pb.AtappEtcd) { cfg.MutableCluster().RetryInterval = durationpb.New(v) })
@@ -96,7 +113,7 @@ func (c *EtcdCluster) SetConfEtcdMembersRetryIntervalMin(v int64) {
 	c.SetConfEtcdMembersRetryInterval(time.Duration(v) * time.Minute)
 }
 func (c *EtcdCluster) GetConfKeepaliveTimeout() time.Duration {
-	return duration(c.configSnapshot().GetKeepalive().GetTimeout().AsDuration(), 16*time.Second)
+	return duration(c.configSnapshot().GetKeepalive().GetTimeout().AsDuration(), defaultLeaseTimeout)
 }
 func (c *EtcdCluster) SetConfKeepaliveTimeout(v time.Duration) {
 	c.changeConfig(func(cfg *pb.AtappEtcd) { cfg.MutableKeepalive().Timeout = durationpb.New(v) })
@@ -105,7 +122,7 @@ func (c *EtcdCluster) SetConfKeepaliveTimeoutSec(v int64) {
 	c.SetConfKeepaliveTimeout(time.Duration(v) * time.Second)
 }
 func (c *EtcdCluster) GetConfKeepaliveInterval() time.Duration {
-	return duration(c.configSnapshot().GetKeepalive().GetTtl().AsDuration(), 5*time.Second)
+	return duration(c.configSnapshot().GetKeepalive().GetTtl().AsDuration(), defaultLeaseRefreshInterval)
 }
 func (c *EtcdCluster) SetConfKeepaliveInterval(v time.Duration) {
 	c.changeConfig(func(cfg *pb.AtappEtcd) { cfg.MutableKeepalive().Ttl = durationpb.New(v) })
@@ -114,7 +131,7 @@ func (c *EtcdCluster) SetConfKeepaliveIntervalSec(v int64) {
 	c.SetConfKeepaliveInterval(time.Duration(v) * time.Second)
 }
 func (c *EtcdCluster) GetConfKeepaliveRetryInterval() time.Duration {
-	return duration(c.configSnapshot().GetKeepalive().GetRetryInterval().AsDuration(), 3*time.Second)
+	return duration(c.configSnapshot().GetKeepalive().GetRetryInterval().AsDuration(), defaultRegistrationRetryInterval)
 }
 func (c *EtcdCluster) SetConfKeepaliveRetryInterval(v time.Duration) {
 	c.changeConfig(func(cfg *pb.AtappEtcd) { cfg.MutableKeepalive().RetryInterval = durationpb.New(v) })
@@ -126,9 +143,9 @@ func (c *EtcdCluster) SetConfKeepaliveRetryIntervalSec(v int64) {
 func (c *EtcdCluster) GetConfHTTPTimeout() time.Duration {
 	req := c.configSnapshot().GetRequest()
 	if c.IsReady() {
-		return duration(req.GetTimeout().AsDuration(), 10*time.Second)
+		return duration(req.GetTimeout().AsDuration(), defaultRequestTimeout)
 	}
-	return duration(req.GetInitializationTimeout().AsDuration(), 3*time.Second)
+	return duration(req.GetInitializationTimeout().AsDuration(), defaultInitRequestTimeout)
 }
 func (c *EtcdCluster) SetConfHTTPRequestTimeout(v time.Duration) {
 	c.changeConfig(func(cfg *pb.AtappEtcd) { cfg.MutableRequest().Timeout = durationpb.New(v) })
@@ -137,7 +154,7 @@ func (c *EtcdCluster) SetConfHTTPInitializationTimeout(v time.Duration) {
 	c.changeConfig(func(cfg *pb.AtappEtcd) { cfg.MutableRequest().InitializationTimeout = durationpb.New(v) })
 }
 func (c *EtcdCluster) GetConfHTTPConnectTimeout() time.Duration {
-	return duration(c.configSnapshot().GetRequest().GetConnectTimeout().AsDuration(), 5*time.Second)
+	return duration(c.configSnapshot().GetRequest().GetConnectTimeout().AsDuration(), defaultConnectTimeout)
 }
 func (c *EtcdCluster) SetConfHTTPConnectTimeout(v time.Duration) {
 	c.changeConfig(func(cfg *pb.AtappEtcd) { cfg.MutableRequest().ConnectTimeout = durationpb.New(v) })

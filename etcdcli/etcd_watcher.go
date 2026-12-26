@@ -12,6 +12,12 @@ import (
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
 )
 
+const (
+	defaultWatchRetryInterval = 15 * time.Second
+	defaultWatchTimeout       = time.Hour
+	defaultSnapshotTimeout    = 3 * time.Minute
+)
+
 type WatchOptions struct {
 	RetryInterval, RequestTimeout, GetRequestTimeout, StartupDelayMin, StartupDelayMax time.Duration
 	PrevKV, ProgressNotify                                                             bool
@@ -28,11 +34,16 @@ type EtcdWatcher struct {
 }
 
 func NewEtcdWatcher(owner *EtcdCluster, path string, rangeEnd ...string) *EtcdWatcher {
-	end := "+1"
+	end := RangeEndPrefix
 	if len(rangeEnd) > 0 {
 		end = rangeEnd[0]
 	}
-	return &EtcdWatcher{owner: owner, path: path, end: end, options: WatchOptions{RetryInterval: 15 * time.Second, RequestTimeout: time.Hour, GetRequestTimeout: 3 * time.Minute, ProgressNotify: true}}
+	return &EtcdWatcher{owner: owner, path: path, end: end, options: WatchOptions{
+		RetryInterval:     defaultWatchRetryInterval,
+		RequestTimeout:    defaultWatchTimeout,
+		GetRequestTimeout: defaultSnapshotTimeout,
+		ProgressNotify:    true,
+	}}
 }
 func (w *EtcdWatcher) GetPath() string           { return w.path }
 func (w *EtcdWatcher) GetOwner() *EtcdCluster    { return w.owner }
@@ -42,9 +53,9 @@ func (w *EtcdWatcher) SetConfFromProtobuf(c *pb.AtappEtcdWatcher) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	o := &w.options
-	o.RetryInterval = duration(c.GetRetryInterval().AsDuration(), 15*time.Second)
-	o.RequestTimeout = duration(c.GetRequestTimeout().AsDuration(), time.Hour)
-	o.GetRequestTimeout = duration(c.GetGetRequestTimeout_().AsDuration(), 3*time.Minute)
+	o.RetryInterval = duration(c.GetRetryInterval().AsDuration(), defaultWatchRetryInterval)
+	o.RequestTimeout = duration(c.GetRequestTimeout().AsDuration(), defaultWatchTimeout)
+	o.GetRequestTimeout = duration(c.GetGetRequestTimeout_().AsDuration(), defaultSnapshotTimeout)
 	o.StartupDelayMin = c.GetStartupRandomDelayMin().AsDuration()
 	o.StartupDelayMax = c.GetStartupRandomDelayMax().AsDuration()
 }
@@ -195,7 +206,7 @@ func (w *EtcdWatcher) run(ctx context.Context) {
 		immediate := false
 		if revision == 0 || retry {
 			end := w.end
-			timeout := duration(o.GetRequestTimeout, 3*time.Minute)
+			timeout := duration(o.GetRequestTimeout, defaultSnapshotTimeout)
 			if retry {
 				end = ""
 				// A retry range only refreshes authorization/revision state. It
@@ -204,7 +215,7 @@ func (w *EtcdWatcher) run(ctx context.Context) {
 			}
 			var snapshot RangeResponse
 			getCtx, cancel := context.WithTimeout(ctx, timeout)
-			err = w.owner.request(getCtx, "/v3/kv/range", PackKeyRange(w.path, end), func(d *json.Decoder) error { return d.Decode(&snapshot) })
+			err = w.owner.request(getCtx, apiKVRange, PackKeyRange(w.path, end), func(d *json.Decoder) error { return d.Decode(&snapshot) })
 			cancel()
 			if err == nil && !retry {
 				revision = snapshot.Header.Revision
@@ -223,7 +234,7 @@ func (w *EtcdWatcher) run(ctx context.Context) {
 			}
 		}
 		if err == nil && revision > 0 {
-			watchCtx, cancel := context.WithTimeout(ctx, duration(o.RequestTimeout, time.Hour))
+			watchCtx, cancel := context.WithTimeout(ctx, duration(o.RequestTimeout, defaultWatchTimeout))
 			req, createErr := w.owner.CreateRequestWatch(watchCtx, w.path, w.end, revision+1, o.PrevKV, o.ProgressNotify)
 			if createErr != nil {
 				cancel()
@@ -261,7 +272,7 @@ func (w *EtcdWatcher) run(ctx context.Context) {
 		if immediate {
 			continue
 		}
-		if !waitFor(ctx, duration(o.RetryInterval, 15*time.Second)) {
+		if !waitFor(ctx, duration(o.RetryInterval, defaultWatchRetryInterval)) {
 			return
 		}
 	}

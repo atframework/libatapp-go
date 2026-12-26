@@ -15,6 +15,41 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const (
+	configRoot          = "atapp"
+	configPathSeparator = "."
+	configEnvPrefix     = "ATAPP"
+	configMetadata      = "metadata"
+	envMetadataSuffix   = "_METADATA_"
+	configArea          = "area"
+	envAreaSuffix       = "_AREA_"
+	envLogSuffix        = "_LOG"
+	configEtcdSection   = "etcd"
+	configLogSection    = "log"
+	configLogIndex      = "index"
+	configEtcdLogPath   = configRoot + configPathSeparator + configEtcdSection + configPathSeparator + configLogSection
+	envEtcdLogPrefix    = configEnvPrefix + "_ETCD" + envLogSuffix
+)
+
+const (
+	legacyLogCategories = "cat"
+	legacyLogCount      = "number"
+	configLogName       = "name"
+	configLogSink       = "sink"
+	configLogCategory   = "category"
+	configSection       = "config"
+	configExternal      = "external"
+)
+
+const (
+	configFormatYAML      = "yaml"
+	configFormatYML       = "yml"
+	configFormatMarkers   = ":-[=;"
+	configBOM             = "\uFEFF"
+	iniInitialBufferBytes = 4 << 10
+	iniMaxLineBytes       = 16 << 20
+)
+
 func mergeConfig(dst, src map[string]any, overwrite bool, desc protoreflect.MessageDescriptor) {
 	for key, value := range src {
 		old, found := dst[key]
@@ -32,10 +67,10 @@ func mergeConfig(dst, src map[string]any, overwrite bool, desc protoreflect.Mess
 					continue
 				}
 				child = f.Message()
-			} else if key == "log" && desc.FullName() == (&pb.AtappConfigure{}).ProtoReflect().Descriptor().FullName() {
+			} else if key == configLogSection && desc.FullName() == (&pb.AtappConfigure{}).ProtoReflect().Descriptor().FullName() {
 				child = (&pb.AtappLog{}).ProtoReflect().Descriptor()
 			}
-		} else if key == "atapp" {
+		} else if key == configRoot {
 			child = (&pb.AtappConfigure{}).ProtoReflect().Descriptor()
 		}
 		nextMap, isMap := value.(map[string]any)
@@ -156,10 +191,10 @@ func normalizeINI(m map[string]any, desc protoreflect.MessageDescriptor) {
 func decodeINI(r io.Reader) (map[string]any, error) {
 	out := map[string]any{}
 	scan := bufio.NewScanner(r)
-	scan.Buffer(make([]byte, 4096), 16<<20)
+	scan.Buffer(make([]byte, iniInitialBufferBytes), iniMaxLineBytes)
 	var section []string
 	for lineNo := 1; scan.Scan(); lineNo++ {
-		line := strings.TrimSpace(strings.TrimPrefix(scan.Text(), "\uFEFF"))
+		line := strings.TrimSpace(strings.TrimPrefix(scan.Text(), configBOM))
 		if line == "" || line[0] == ';' || line[0] == '#' {
 			continue
 		}
@@ -212,23 +247,23 @@ func decodeINI(r io.Reader) (map[string]any, error) {
 		return nil, err
 	}
 	// INI logging groups sinks by category name and uses numeric category indexes.
-	app, _ := out["atapp"].(map[string]any)
-	log, _ := app["log"].(map[string]any)
-	if cats, ok := log["cat"].(map[string]any); ok {
-		delete(cats, "number")
+	app, _ := out[configRoot].(map[string]any)
+	log, _ := app[configLogSection].(map[string]any)
+	if cats, ok := log[legacyLogCategories].(map[string]any); ok {
+		delete(cats, legacyLogCount)
 		for idx, raw := range cats {
 			if item, ok := raw.(map[string]any); ok {
-				item["index"] = idx
-				if name, ok := item["name"].(string); ok {
+				item[configLogIndex] = idx
+				if name, ok := item[configLogName].(string); ok {
 					if sinks, found := log[name]; found {
-						item["sink"] = sinks
+						item[configLogSink] = sinks
 						delete(log, name)
 					}
 				}
 			}
 		}
-		log["category"] = cats
-		delete(log, "cat")
+		log[configLogCategory] = cats
+		delete(log, legacyLogCategories)
 	}
 	normalizeINI(app, (&pb.AtappConfigure{}).ProtoReflect().Descriptor())
 	// The logging message has a separate root descriptor.
@@ -245,13 +280,13 @@ func readConfigFile(rule string) (map[string]any, bool, error) {
 	if format == "" {
 		scan := bufio.NewScanner(file)
 		for scan.Scan() {
-			line := strings.TrimPrefix(scan.Text(), "\uFEFF")
+			line := strings.TrimPrefix(scan.Text(), configBOM)
 			if before, _, ok := strings.Cut(line, "#"); ok {
 				line = before
 			}
-			if i := strings.IndexAny(line, ":-[=;"); i >= 0 {
+			if i := strings.IndexAny(line, configFormatMarkers); i >= 0 {
 				if line[i] == ':' || line[i] == '-' {
-					format = "yaml"
+					format = configFormatYAML
 				}
 				break
 			}
@@ -263,7 +298,7 @@ func readConfigFile(rule string) (map[string]any, bool, error) {
 			return nil, false, err
 		}
 	}
-	isYaml := format == "yaml" || format == "yml"
+	isYaml := format == configFormatYAML || format == configFormatYML
 	if isYaml {
 		m, err := decodeYAML(file)
 		return m, true, err
@@ -301,11 +336,11 @@ func loadConfigFiles(path string) (map[string]any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load %s: %w", name, err)
 		}
-		app, _ := m["atapp"].(map[string]any)
-		config, _ := app["config"].(map[string]any)
+		app, _ := m[configRoot].(map[string]any)
+		config, _ := app[configSection].(map[string]any)
 		// The C++ reference only enqueues external paths from the INI loader.
 		if !isYaml {
-			switch ext := config["external"].(type) {
+			switch ext := config[configExternal].(type) {
 			case string:
 				if ext != "" {
 					queue = append(queue, ext)

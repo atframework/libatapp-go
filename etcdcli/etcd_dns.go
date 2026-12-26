@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const dualStackNetwork = "ip"
+
 type resolvedHost struct {
 	addresses []netip.Addr
 	expires   time.Time
@@ -42,7 +44,7 @@ func registryDialer(d *net.Dialer, ttl time.Duration) func(context.Context, stri
 		entry, ok := cache[host]
 		mu.Unlock()
 		if !ok || ttl > 0 && !now.Before(entry.expires) {
-			ips, err := resolver.LookupNetIP(ctx, "ip", host)
+			ips, err := resolver.LookupNetIP(ctx, dualStackNetwork, host)
 			if err != nil {
 				return nil, err
 			}

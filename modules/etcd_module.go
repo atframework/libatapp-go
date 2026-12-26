@@ -11,6 +11,13 @@ import (
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
 )
 
+const (
+	fallbackEtcdInitTimeout      = 10 * time.Second
+	minEtcdInitTickInterval      = 16 * time.Millisecond
+	registrationCheckLimit       = 5
+	maxRegistrationRequestErrors = 5
+)
+
 // EtcdModule owns one registry and the actors registered under its configured prefix.
 type EtcdModule struct {
 	mu      sync.RWMutex
@@ -19,9 +26,11 @@ type EtcdModule struct {
 	path    string
 }
 
+const etcdRootPath = "/"
+
 func GenerateEtcdPath(path string) string {
 	if path == "" {
-		return "/"
+		return etcdRootPath
 	}
 	if strings.HasSuffix(path, "/") || strings.HasSuffix(path, "\\") {
 		return path
@@ -170,11 +179,11 @@ func (m *EtcdModule) waitForKeepalives(parent context.Context, actors []*etcdcli
 	cluster := m.GetEtcdCluster()
 	timeout := config.GetInit().GetTimeout().AsDuration()
 	if timeout <= 0 {
-		timeout = 10 * time.Second
+		timeout = fallbackEtcdInitTimeout
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	timer := time.NewTicker(max(16*time.Millisecond, config.GetInit().GetTickInterval().AsDuration()))
+	timer := time.NewTicker(max(minEtcdInitTickInterval, config.GetInit().GetTickInterval().AsDuration()))
 	defer timer.Stop()
 	for {
 		cluster.Tick()
@@ -184,7 +193,7 @@ func (m *EtcdModule) waitForKeepalives(parent context.Context, actors []*etcdcli
 				continue
 			}
 			checked, pass, _, tries := a.CheckStatus()
-			if checked && !pass || !checked && (tries >= 5 || cluster.GetStats().ContinueErrorRequests > 5) {
+			if checked && !pass || !checked && (tries >= registrationCheckLimit || cluster.GetStats().ContinueErrorRequests > maxRegistrationRequestErrors) {
 				return fmt.Errorf("etcd registration check failed for %s", a.GetPath())
 			}
 			ready = ready && checked && pass

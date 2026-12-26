@@ -136,7 +136,7 @@ func (app *AppInstance) GetLastTickTime() time.Time {
 func (app *AppInstance) GetNextTickTime() time.Time {
 	interval := app.runtimeConfig().pb.GetTimer().GetTickInterval().AsDuration()
 	if interval <= 0 {
-		interval = 32 * time.Millisecond
+		interval = fallbackTickInterval
 	}
 	return app.GetLastTickTime().Add(interval)
 }

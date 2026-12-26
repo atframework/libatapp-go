@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+const unscheduledPeerIndex = -1
+
 // A bus ID indexes its logical handles and the handles using it as a proxy.
 // All of them share a single wakeup for retry or topology expiry.
 type busPeer struct {
@@ -36,7 +38,7 @@ func (q *busWakeHeap) Pop() any {
 	p := (*q)[last]
 	(*q)[last] = nil
 	*q = (*q)[:last]
-	p.index = -1
+	p.index = unscheduledPeerIndex
 	return p
 }
 
@@ -46,7 +48,7 @@ func (c *ConnectorAtbus) track(id uint64, h *ConnectionHandle, r *busRoute) {
 		if c.peers == nil {
 			c.peers = make(map[uint64]*busPeer)
 		}
-		p = &busPeer{id: id, index: -1}
+		p = &busPeer{id: id, index: unscheduledPeerIndex}
 		c.peers[id] = p
 	}
 	if id == h.TargetID {
@@ -80,7 +82,7 @@ func (c *ConnectorAtbus) untrack(id uint64, h *ConnectionHandle) {
 		}
 	}
 	if len(p.targets) == 0 && len(p.proxyForBusID) == 0 {
-		if p.index >= 0 {
+		if p.index > unscheduledPeerIndex {
 			heap.Remove(&c.wakes, p.index)
 		}
 		delete(c.peers, id)
@@ -126,10 +128,10 @@ func (c *ConnectorAtbus) schedule(id uint64) {
 		at = d.next
 	}
 	if at.IsZero() {
-		if p.index >= 0 {
+		if p.index > unscheduledPeerIndex {
 			heap.Remove(&c.wakes, p.index)
 		}
-	} else if p.index < 0 {
+	} else if p.index <= unscheduledPeerIndex {
 		p.at = at
 		heap.Push(&c.wakes, p)
 	} else if !p.at.Equal(at) {

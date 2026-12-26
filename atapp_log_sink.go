@@ -2,9 +2,41 @@ package libatapp
 
 import (
 	"strings"
+	"time"
 
 	log "github.com/atframework/atframe-utils-go/log"
 	pb "github.com/atframework/libatapp-go/protocol/atframe"
+)
+
+const (
+	defaultLogPrefix      = "[%P][%L](%k:%n): "
+	defaultLogFilePattern = "server.%N.log"
+	defaultLogRotateBytes = 256 << 10 // Matches the C++ log_sink_maker.
+	defaultLogRotateCount = 10
+	defaultLogBufferBytes = 64 << 10
+	syslogOptionPerror    = "perror"
+)
+
+const (
+	startupLogMaxBytes      = 100 << 20
+	startupLogRotateCount   = 1
+	startupLogFlushInterval = time.Second
+	startupLogBufferBytes   = 4 << 10
+)
+
+// Preserve both error field spellings used by existing log consumers.
+const (
+	logFieldInfo        = "info"
+	logFieldError       = "error"
+	logFieldErr         = "err"
+	logFieldFile        = "file"
+	logFieldSignal      = "signal"
+	logFieldConfig      = "config"
+	logFieldConfigFile  = "configFile"
+	logFieldEnvPrefix   = "env prefix"
+	logFieldMessageType = "message_type"
+	logFieldPath        = "path"
+	logFieldField       = "field"
 )
 
 // LogSinkMakerFunc constructs a LogWriter for a configured log sink backend.
@@ -26,15 +58,15 @@ func defaultFileSinkMaker(app *AppInstance, _ int32, _ *pb.AtappLog, _ *pb.Atapp
 	backend := sinkCfg.GetLogBackendFile()
 	pattern := backend.GetFile()
 	if pattern == "" {
-		pattern = "server.%N.log"
+		pattern = defaultLogFilePattern
 	}
 	maxSize := backend.GetRotate().GetSize()
 	if maxSize == 0 {
-		maxSize = 262144 // 256KB default matching C++ log_sink_maker
+		maxSize = defaultLogRotateBytes
 	}
 	rotateNum := backend.GetRotate().GetNumber()
 	if rotateNum == 0 {
-		rotateNum = 10
+		rotateNum = defaultLogRotateCount
 	}
 	flushInterval := backend.GetFlushInterval().AsDuration()
 	return log.NewLogBufferedRotatingWriter(
@@ -44,7 +76,7 @@ func defaultFileSinkMaker(app *AppInstance, _ int32, _ *pb.AtappLog, _ *pb.Atapp
 		maxSize,
 		rotateNum,
 		flushInterval,
-		65536,
+		defaultLogBufferBytes,
 	)
 }
 
@@ -58,7 +90,7 @@ func defaultStderrSinkMaker(*AppInstance, int32, *pb.AtappLog, *pb.AtappLogCateg
 
 func makeBuiltinSyslogSink(_ *AppInstance, _ int32, _ *pb.AtappLog, _ *pb.AtappLogCategory, sinkCfg *pb.AtappLogSink) (log.LogWriter, error) {
 	for _, option := range sinkCfgOptions(sinkCfg) {
-		if strings.EqualFold(option, "perror") {
+		if strings.EqualFold(option, syslogOptionPerror) {
 			return log.NewlogStderrWriter(), nil
 		}
 	}

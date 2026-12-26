@@ -13,6 +13,41 @@ import (
 	ec "github.com/atframework/libatbus-go/error_code"
 )
 
+const (
+	workerPoolModuleName    = "atapp: worker pool module"
+	defaultWorkerQueueSize  = 20480
+	defaultWorkerMinCount   = 2
+	defaultWorkerMaxCount   = 4
+	minBackgroundWorkers    = 1
+	workerStartupTimeout    = 30 * time.Second
+	workerStopBackoffFactor = 2
+)
+
+const (
+	minWorkerTickInterval             = time.Millisecond
+	defaultWorkerTickMinInterval      = 4 * time.Millisecond
+	defaultWorkerTickMaxInterval      = 128 * time.Millisecond
+	defaultWorkerTickPreserveInterval = 8 * time.Millisecond
+	workerTickScaleFactor             = 2
+	workerNoActionCheckLimit          = 256
+	// A running worker with an invalid tick uses a separate microsecond floor.
+	fallbackBackgroundTickMin = 4 * time.Microsecond
+	fallbackMainJobBudget     = 8 * time.Millisecond
+)
+
+const (
+	secondsPerMinute              = int64(time.Minute / time.Second)
+	workerBusyCompareThreshold    = 8 * time.Millisecond
+	cpuPermilleScale              = 1000
+	defaultScalingUpCPUPermille   = 600
+	defaultScalingUpQueueSize     = 16
+	defaultScalingUpWindowSec     = 10
+	defaultScalingDownCPUPermille = 500
+	defaultScalingDownQueueSize   = 12
+	defaultScalingDownWindowSec   = 10
+	defaultLeakScanIntervalSec    = 300
+)
+
 // WorkerContext identifies a worker slot and its unique instance generation.
 type WorkerContext struct {
 	WorkerID       uint32
@@ -172,7 +207,8 @@ func compareWorkerKeys(a, b workerCompareKey) int {
 	if c := cmp.Compare(a.pendingJobs, b.pendingJobs); c != 0 {
 		return c
 	}
-	if (a.lastSecondBusyUs >= 8000 || b.lastSecondBusyUs >= 8000) && a.lastSecondBusyUs != b.lastSecondBusyUs {
+	busyThresholdUs := workerBusyCompareThreshold.Microseconds()
+	if (a.lastSecondBusyUs >= busyThresholdUs || b.lastSecondBusyUs >= busyThresholdUs) && a.lastSecondBusyUs != b.lastSecondBusyUs {
 		return cmp.Compare(a.lastSecondBusyUs, b.lastSecondBusyUs)
 	}
 	if c := cmp.Compare(a.lastMinuteBusyUs, b.lastMinuteBusyUs); c != 0 {
@@ -204,17 +240,17 @@ type poolWorker struct {
 
 	ticks workerTickContainer
 
-	currentTickIntervalUs  atomic.Int64
-	currentTickSecondBusy  atomic.Int64
-	currentTickSecondWait  atomic.Int64
-	cpuTimeBusyUs          atomic.Int64
-	cpuTimeSleepUs         atomic.Int64
-	cpuTimeLastSecondBusy  atomic.Int64
-	cpuTimeLastMinuteBusy  atomic.Int64
-	cpuCheckpointSecond    int64
-	cpuCheckpointMinute    int64
-	cpuCollectScalingUpUs  atomic.Int64
-	cpuCollectScalingDnUs  atomic.Int64
+	currentTickIntervalUs atomic.Int64
+	currentTickSecondBusy atomic.Int64
+	currentTickSecondWait atomic.Int64
+	cpuTimeBusyUs         atomic.Int64
+	cpuTimeSleepUs        atomic.Int64
+	cpuTimeLastSecondBusy atomic.Int64
+	cpuTimeLastMinuteBusy atomic.Int64
+	cpuCheckpointSecond   int64
+	cpuCheckpointMinute   int64
+	cpuCollectScalingUpUs atomic.Int64
+	cpuCollectScalingDnUs atomic.Int64
 }
 
 func newPoolWorker(owner *WorkerPoolModule, workerID uint32, uniqueID uint64) *poolWorker {
@@ -228,8 +264,8 @@ func newPoolWorker(owner *WorkerPoolModule, workerID uint32, uniqueID uint64) *p
 	w.status.Store(uint32(workerStatusCreated))
 	w.createdNano.Store(time.Now().UnixNano())
 	minUs := owner.tickMinIntervalUs.Load()
-	if minUs < 1000 {
-		minUs = 4000
+	if minUs < minWorkerTickInterval.Microseconds() {
+		minUs = defaultWorkerTickMinInterval.Microseconds()
 	}
 	w.currentTickIntervalUs.Store(minUs)
 	return w
@@ -258,7 +294,7 @@ func (w *poolWorker) isExiting() bool {
 	}
 	if st == workerStatusCreated {
 		elapsed := time.Since(time.Unix(0, w.createdNano.Load()))
-		if elapsed < -30*time.Second || elapsed > 30*time.Second {
+		if elapsed < -workerStartupTimeout || elapsed > workerStartupTimeout {
 			return true
 		}
 	}
@@ -272,7 +308,7 @@ func (w *poolWorker) isExited() bool {
 	}
 	if st == workerStatusCreated {
 		elapsed := time.Since(time.Unix(0, w.createdNano.Load()))
-		if elapsed < -30*time.Second || elapsed > 30*time.Second {
+		if elapsed < -workerStartupTimeout || elapsed > workerStartupTimeout {
 			return true
 		}
 	}
@@ -462,8 +498,8 @@ func (w *poolWorker) run() {
 			secStart := time.Unix(sec, 0)
 			secBusy := max(busyUs, end.Sub(secStart).Microseconds())
 			w.cpuTimeLastSecondBusy.Store(secBusy)
-			if w.cpuCheckpointMinute > sec || w.cpuCheckpointMinute+60 < sec {
-				w.cpuCheckpointMinute = sec - (sec % 60)
+			if w.cpuCheckpointMinute > sec || w.cpuCheckpointMinute+secondsPerMinute < sec {
+				w.cpuCheckpointMinute = sec - (sec % secondsPerMinute)
 				minStart := time.Unix(w.cpuCheckpointMinute, 0)
 				w.cpuTimeLastMinuteBusy.Store(max(busyUs, end.Sub(minStart).Microseconds()))
 			} else {
@@ -479,12 +515,12 @@ func (w *poolWorker) run() {
 		if elapsed < tickInterval {
 			w.sleepFor(tickInterval - elapsed)
 		}
-		if w.currentTickSecondBusy.Load()+w.currentTickSecondWait.Load() >= 1_000_000 {
+		if w.currentTickSecondBusy.Load()+w.currentTickSecondWait.Load() >= time.Second.Microseconds() {
 			w.currentTickSecondBusy.Store(0)
 			w.currentTickSecondWait.Store(0)
 			preserveUs := m.tickPreserveUs.Load()
 			if preserveUs <= 0 {
-				preserveUs = 8000
+				preserveUs = defaultWorkerTickPreserveInterval.Microseconds()
 			}
 			w.sleepFor(time.Duration(preserveUs) * time.Microsecond)
 		}
@@ -514,7 +550,7 @@ func (w *poolWorker) run() {
 func (w *poolWorker) backgroundJobTick(tickCurrent, tickMin, tickMax time.Duration) bool {
 	start := time.Now()
 	ranWork := false
-	noActionCounter := 256
+	noActionCounter := workerNoActionCheckLimit
 	for {
 		job, ok := w.popJob()
 		if !ok {
@@ -545,13 +581,13 @@ func (w *poolWorker) backgroundJobTick(tickCurrent, tickMin, tickMax time.Durati
 			}
 		}
 		cost := time.Since(start)
-		if cost*2 <= tickCurrent {
-			tickCurrent /= 2
+		if cost*workerTickScaleFactor <= tickCurrent {
+			tickCurrent /= workerTickScaleFactor
 		} else if cost >= tickCurrent {
-			tickCurrent *= 2
+			tickCurrent *= workerTickScaleFactor
 		}
 		if tickMin < time.Microsecond {
-			tickMin = 4 * time.Microsecond
+			tickMin = fallbackBackgroundTickMin
 		}
 		if tickMax < tickMin {
 			tickMax = tickMin
@@ -582,16 +618,16 @@ type scalingConfigure struct {
 
 func defaultScalingConfigure() scalingConfigure {
 	return scalingConfigure{
-		queueSizeLimit:         20480,
-		maxWorkers:             4,
-		minWorkers:             2,
-		scalingUpCpuPermil:     600,
-		scalingUpQueueSize:     16,
-		scalingUpWindowSec:     10,
-		scalingDownCpuPermil:   500,
-		scalingDownQueueSize:   12,
-		scalingDownWindowSec:   10,
-		leakScanIntervalSecond: 300,
+		queueSizeLimit:         defaultWorkerQueueSize,
+		maxWorkers:             defaultWorkerMaxCount,
+		minWorkers:             defaultWorkerMinCount,
+		scalingUpCpuPermil:     defaultScalingUpCPUPermille,
+		scalingUpQueueSize:     defaultScalingUpQueueSize,
+		scalingUpWindowSec:     defaultScalingUpWindowSec,
+		scalingDownCpuPermil:   defaultScalingDownCPUPermille,
+		scalingDownQueueSize:   defaultScalingDownQueueSize,
+		scalingDownWindowSec:   defaultScalingDownWindowSec,
+		leakScanIntervalSecond: defaultLeakScanIntervalSec,
 	}
 }
 
@@ -639,14 +675,14 @@ func NewWorkerPoolModule(owner types.AppImpl) *WorkerPoolModule {
 		lastScalingDownCheckpoint: now,
 		leakScanCheckpoint:        now,
 	}
-	m.expectWorkers.Store(2)
-	m.tickMinIntervalUs.Store(4000)
-	m.tickMaxIntervalUs.Store(128000)
-	m.tickPreserveUs.Store(8000)
+	m.expectWorkers.Store(defaultWorkerMinCount)
+	m.tickMinIntervalUs.Store(defaultWorkerTickMinInterval.Microseconds())
+	m.tickMaxIntervalUs.Store(defaultWorkerTickMaxInterval.Microseconds())
+	m.tickPreserveUs.Store(defaultWorkerTickPreserveInterval.Microseconds())
 	return m
 }
 
-func (m *WorkerPoolModule) Name() string { return "atapp: worker pool module" }
+func (m *WorkerPoolModule) Name() string { return workerPoolModuleName }
 
 // IsWorkerContextValid reports whether context addresses a background worker slot.
 func IsWorkerContextValid(ctx WorkerContext) bool {
@@ -676,20 +712,20 @@ func (m *WorkerPoolModule) Reload() error {
 	}
 
 	maxTickUs := durationMicroseconds(cfg.GetTickMaxInterval())
-	if maxTickUs <= 1000 {
-		maxTickUs = 128000
+	if maxTickUs <= minWorkerTickInterval.Microseconds() {
+		maxTickUs = defaultWorkerTickMaxInterval.Microseconds()
 	}
 	m.tickMaxIntervalUs.Store(maxTickUs)
 
 	minTickUs := durationMicroseconds(cfg.GetTickMinInterval())
-	if minTickUs < 1000 {
-		minTickUs = 4000
+	if minTickUs < minWorkerTickInterval.Microseconds() {
+		minTickUs = defaultWorkerTickMinInterval.Microseconds()
 	}
 	m.tickMinIntervalUs.Store(minTickUs)
 
 	preserveUs := durationMicroseconds(cfg.GetTickPreserveInterval())
-	if preserveUs < 1000 {
-		preserveUs = 8000
+	if preserveUs < minWorkerTickInterval.Microseconds() {
+		preserveUs = defaultWorkerTickPreserveInterval.Microseconds()
 	}
 	m.tickPreserveUs.Store(preserveUs)
 
@@ -708,7 +744,7 @@ func (m *WorkerPoolModule) Reload() error {
 			sc.minWorkers = sc.maxWorkers
 		}
 		if sc.minWorkers == 0 {
-			sc.minWorkers = 1
+			sc.minWorkers = minBackgroundWorkers
 		}
 		if sc.minWorkers > sc.maxWorkers {
 			sc.maxWorkers = sc.minWorkers
@@ -720,7 +756,7 @@ func (m *WorkerPoolModule) Reload() error {
 			upPermil = rules.GetScalingDownCpuPermillage()
 		}
 		if upPermil <= 0 {
-			upPermil = 600
+			upPermil = defaultScalingUpCPUPermille
 		}
 		sc.scalingUpCpuPermil = upPermil
 		sc.scalingUpQueueSize = rules.GetScalingUpQueueSize()
@@ -730,7 +766,7 @@ func (m *WorkerPoolModule) Reload() error {
 
 		downPermil := rules.GetScalingDownCpuPermillage()
 		if downPermil <= 0 {
-			downPermil = 500
+			downPermil = defaultScalingDownCPUPermille
 		}
 		sc.scalingDownCpuPermil = min(downPermil, sc.scalingUpCpuPermil)
 		sc.scalingDownQueueSize = rules.GetScalingDownQueueSize()
@@ -825,7 +861,7 @@ func (m *WorkerPoolModule) TickAt(now time.Time) int {
 			}
 			m.workerMu.Unlock()
 
-			target := uint32(((collectBusy.Nanoseconds()*1000)/offset.Nanoseconds())/sc.scalingUpCpuPermil) + 1
+			target := uint32(((collectBusy.Nanoseconds()*cpuPermilleScale)/offset.Nanoseconds())/sc.scalingUpCpuPermil) + 1
 			if sc.scalingUpQueueSize > 0 {
 				byQueue := uint32(queueSize)/sc.scalingUpQueueSize + 1
 				if byQueue > target {
@@ -859,7 +895,7 @@ func (m *WorkerPoolModule) TickAt(now time.Time) int {
 			}
 			m.workerMu.Unlock()
 
-			target := uint32(((collectBusy.Nanoseconds() * 1000) / offset.Nanoseconds()) / sc.scalingDownCpuPermil)
+			target := uint32(((collectBusy.Nanoseconds() * cpuPermilleScale) / offset.Nanoseconds()) / sc.scalingDownCpuPermil)
 			if sc.scalingDownQueueSize > 0 {
 				byQueue := uint32(queueSize) / sc.scalingDownQueueSize
 				if byQueue > target {
@@ -945,7 +981,7 @@ func (m *WorkerPoolModule) internalCleanup() {
 	maxSleep := max(sleepInterval, time.Duration(m.tickMaxIntervalUs.Load())*time.Microsecond)
 	for m.internalReduceWorkers() {
 		time.Sleep(sleepInterval)
-		sleepInterval = min(maxSleep, sleepInterval*2)
+		sleepInterval = min(maxSleep, sleepInterval*workerStopBackoffFactor)
 	}
 
 	m.onWorkerCreated.clear()
@@ -981,11 +1017,11 @@ func (m *WorkerPoolModule) sharedJobLen() int {
 func (m *WorkerPoolModule) doSharedJobOnMainThread() int {
 	tickMaxUs := m.tickMaxIntervalUs.Load()
 	if tickMaxUs <= 0 {
-		tickMaxUs = 8000
+		tickMaxUs = fallbackMainJobBudget.Microseconds()
 	}
 	budget := time.Duration(tickMaxUs) * time.Microsecond
 	start := time.Now()
-	noActionCounter := 256
+	noActionCounter := workerNoActionCheckLimit
 	ran := 0
 	mainCtx := WorkerContext{WorkerID: uint32(WorkerTypeMain), WorkerUniqueID: 0}
 	for {

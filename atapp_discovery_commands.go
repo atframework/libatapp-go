@@ -18,7 +18,7 @@ func (app *AppInstance) discoveryCommand(argv []string) ([]string, connectors.Co
 	}
 	m := app.discovery
 	switch argv[0] {
-	case "enable-discovery":
+	case commandEnableDiscovery:
 		if m.IsDiscoveryEnabled() {
 			return []string{"Service discovery context is already enabled, skip command."}, connectors.OK
 		}
@@ -27,20 +27,26 @@ func (app *AppInstance) discoveryCommand(argv []string) ([]string, connectors.Co
 			return []string{"Service discovery context can not be enabled, maybe need configure etcd.hosts."}, connectors.OK
 		}
 		return []string{"Service discovery context is enabled now."}, connectors.OK
-	case "disable-discovery":
+	case commandDisableDiscovery:
 		if !m.IsDiscoveryEnabled() {
 			return []string{"Service discovery context is already disabled, skip command."}, connectors.OK
 		}
 		m.DisableDiscovery()
 		return []string{"Service discovery context is disabled now."}, connectors.OK
-	case "list-discovery":
+	case commandListDiscovery:
+		const (
+			listStartArg    = 1
+			listEndArg      = 2
+			destroyEventOn  = "ON"
+			destroyEventOff = "OFF"
+		)
 		nodes := m.GetGlobalDiscovery().GetSortedNodes(nil)
 		var start, end uint64
-		if len(argv) > 1 {
-			start, _ = strconv.ParseUint(argv[1], 10, 64)
+		if len(argv) > listStartArg {
+			start, _ = strconv.ParseUint(argv[listStartArg], 10, 64)
 		}
-		if len(argv) > 2 {
-			end, _ = strconv.ParseUint(argv[2], 10, 64)
+		if len(argv) > listEndArg {
+			end, _ = strconv.ParseUint(argv[listEndArg], 10, 64)
 		}
 		if end == 0 || end > uint64(len(nodes)) {
 			end = uint64(len(nodes))
@@ -53,19 +59,19 @@ func (app *AppInstance) discoveryCommand(argv []string) ([]string, connectors.Co
 				return nil, connectors.InvalidParams
 			}
 			h := n.GetNameHash()
-			status := "OFF"
+			status := destroyEventOff
 			if n.GetOnDestroy() != nil {
-				status = "ON"
+				status = destroyEventOn
 			}
 			out = append(out, fmt.Sprintf("node -> private data: %#x, destroy event: %s, hash: %016x%016x, %s", n.GetPrivateDataUPtr(), status, h[0], h[1], data))
 		}
 		return out, connectors.OK
-	case "stop":
-		app.upgradeMode.Store(slices.Contains(argv[1:], "--upgrade"))
+	case commandStop:
+		app.upgradeMode.Store(slices.Contains(argv[1:], cliArgUpgrade))
 		_ = app.Stop()
 		return nil, connectors.OK
-	case "reload":
-		app.upgradeMode.Store(slices.Contains(argv[1:], "--upgrade"))
+	case commandReload:
+		app.upgradeMode.Store(slices.Contains(argv[1:], cliArgUpgrade))
 		app.reloadRequested.Store(true)
 		return nil, connectors.OK
 	default:

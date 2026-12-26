@@ -27,6 +27,31 @@ func newFakeWorkerOwner(wp *pb.AtappWorkerPool) *fakeWorkerOwner {
 func (o *fakeWorkerOwner) GetConfig() *types.AppConfig { return &o.cfg }
 func (o *fakeWorkerOwner) GetSysNow() time.Time        { return time.Now() }
 
+func TestWorkerPoolReloadTickBoundaries(t *testing.T) {
+	// The minimum accepts exactly 1 ms, but the maximum must exceed it.
+	for _, tt := range []struct {
+		name                    string
+		input, wantMin, wantMax time.Duration
+	}{
+		{"below floor", 999 * time.Microsecond, 4 * time.Millisecond, 128 * time.Millisecond},
+		{"at floor", time.Millisecond, time.Millisecond, 128 * time.Millisecond},
+		{"above floor", 1001 * time.Microsecond, 1001 * time.Microsecond, 1001 * time.Microsecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			owner := newFakeWorkerOwner(&pb.AtappWorkerPool{
+				TickMinInterval: durationpb.New(tt.input),
+				TickMaxInterval: durationpb.New(tt.input),
+			})
+			pool := NewWorkerPoolModule(owner)
+
+			require.NoError(t, pool.Reload())
+
+			require.Equal(t, tt.wantMin, pool.GetConfigureTickMinInterval())
+			require.Equal(t, tt.wantMax, pool.GetConfigureTickMaxInterval())
+		})
+	}
+}
+
 func TestWorkerPoolBasicSpawnAndStopDrain(t *testing.T) {
 	owner := newFakeWorkerOwner(&pb.AtappWorkerPool{
 		WorkerNumberMin: 2,

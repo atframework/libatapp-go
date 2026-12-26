@@ -11,12 +11,37 @@ import (
 	bt "github.com/atframework/libatbus-go/types"
 )
 
+const commandPollInterval = 4 * time.Millisecond
+
+// Equal priorities preserve the first matching listen address.
+const (
+	commandPriorityUnsupported = iota
+	commandPriorityDNS
+	commandPriorityIPv4
+	commandPriorityATCP
+	commandPriorityLocal
+)
+
+func commandAddressPriority(scheme string) int {
+	switch scheme {
+	case SchemeUnix, SchemePipe:
+		return commandPriorityLocal
+	case SchemeATCP, SchemeIPv6:
+		return commandPriorityATCP
+	case SchemeIPv4:
+		return commandPriorityIPv4
+	case SchemeDNS:
+		return commandPriorityDNS
+	default:
+		return commandPriorityUnsupported
+	}
+}
+
 func commandAddress(listen []string) string {
-	ranks := map[string]int{"unix": 4, "pipe": 4, "atcp": 3, "ipv6": 3, "ipv4": 2, "dns": 1}
-	best, addr := 0, ""
+	best, addr := commandPriorityUnsupported, ""
 	for _, candidate := range listen {
 		scheme, _, _ := strings.Cut(candidate, ":")
-		rank := ranks[strings.ToLower(scheme)]
+		rank := commandAddressPriority(strings.ToLower(scheme))
 		if rank > best {
 			best, addr = rank, candidate
 		}
@@ -75,7 +100,7 @@ func RunCommand(ctx context.Context, id uint64, conf *pb.AtappConfigure, args []
 	for i, s := range args {
 		raw[i] = []byte(s)
 	}
-	ticker := time.NewTicker(4 * time.Millisecond)
+	ticker := time.NewTicker(commandPollInterval)
 	defer ticker.Stop()
 	for {
 		select {

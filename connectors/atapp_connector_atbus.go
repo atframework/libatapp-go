@@ -23,6 +23,17 @@ import (
 	bt "github.com/atframework/libatbus-go/types"
 )
 
+const (
+	fallbackLostTopologyTimeout    = 120 * time.Second
+	fallbackReconnectStartInterval = 8 * time.Second
+	fallbackReconnectMaxInterval   = 60 * time.Second
+)
+
+// Each response part consumes this allowance in addition to its payload.
+const commandPartOverheadBytes = 8
+
+const osWindows = "windows"
+
 type busRoute struct {
 	discovery *etcdcli.EtcdDiscoveryNode
 	proxy     uint64
@@ -81,10 +92,10 @@ func stringSet(ss pb.ReadonlySlice[string]) map[string]struct{} {
 	return m
 }
 
-func (*ConnectorAtbus) Name() string { return "atapp::connector.atbus" }
+func (*ConnectorAtbus) Name() string { return connectorNameAtbus }
 
 func (c *ConnectorAtbus) GetSupportProtocols() []string {
-	return []string{"unix", "pipe", "ipv4", "ipv6", "atcp", "dns"}
+	return []string{SchemeUnix, SchemePipe, SchemeIPv4, SchemeIPv6, SchemeATCP, SchemeDNS}
 }
 
 func inherited(labels pb.ReadonlyMap[string, string], keys []string) map[string]string {
@@ -168,7 +179,7 @@ func (c *ConnectorAtbus) StartWithListener(ctx context.Context, id uint64, conf 
 	var ret Code
 	for _, addr := range conf.GetBus().GetListen() {
 		code := listen(addr)
-		if code < OK && (runtime.GOOS != "windows" || code != Code(ec.EN_ATBUS_ERR_SHM_GET_FAILED)) {
+		if code < OK && (runtime.GOOS != osWindows || code != Code(ec.EN_ATBUS_ERR_SHM_GET_FAILED)) {
 			ret = code
 		}
 	}
@@ -190,7 +201,7 @@ func (c *ConnectorAtbus) StartWithListener(ctx context.Context, id uint64, conf 
 func (c *ConnectorAtbus) OnStartListen(addr string) Code {
 	scheme, _, _ := strings.Cut(addr, ":")
 	switch strings.ToLower(scheme) {
-	case "mem", "shm":
+	case schemeMemory, schemeSharedMemory:
 		return ChannelNotSupported
 	}
 	c.mu.Lock()
@@ -239,14 +250,14 @@ func (c *ConnectorAtbus) initNode(ctx context.Context, id uint64, conf *pb.Atapp
 	n.SetEventHandleOnAddEndpoint(func(_ bt.Node, ep bt.Endpoint, status bt.ErrorType) bt.ErrorType {
 		if ep != nil {
 			id := uint64(ep.GetId())
-			c.enqueue(BusEvent{EndpointEvent: "app_connected", PeerID: id, BusEndpoint: ep, Result: Code(status)})
+			c.enqueue(BusEvent{EndpointEvent: app.AppEventConnected, PeerID: id, BusEndpoint: ep, Result: Code(status)})
 		}
 		return ec.EN_ATBUS_ERR_SUCCESS
 	})
 	n.SetEventHandleOnRemoveEndpoint(func(_ bt.Node, ep bt.Endpoint, status bt.ErrorType) bt.ErrorType {
 		if ep != nil {
 			id := uint64(ep.GetId())
-			c.enqueue(BusEvent{EndpointEvent: "app_disconnected", PeerID: id, BusEndpoint: ep, Result: Code(status)})
+			c.enqueue(BusEvent{EndpointEvent: app.AppEventDisconnected, PeerID: id, BusEndpoint: ep, Result: Code(status)})
 		}
 		return ec.EN_ATBUS_ERR_SUCCESS
 	})
@@ -273,7 +284,7 @@ func (c *ConnectorAtbus) initNode(ctx context.Context, id uint64, conf *pb.Atapp
 		return ec.EN_ATBUS_ERR_SUCCESS
 	})
 	n.SetEventHandleOnShutdown(func(_ bt.Node, reason bt.ErrorType) bt.ErrorType {
-		c.enqueue(BusEvent{EndpointEvent: "app_shutdown", Result: Code(reason)})
+		c.enqueue(BusEvent{EndpointEvent: app.AppEventShutdown, Result: Code(reason)})
 		return ec.EN_ATBUS_ERR_SUCCESS
 	})
 	n.SetEventHandleOnTopologyUpdateUpstream(func(_ bt.Node, _, _ bt.TopologyPeer, _ *bt.TopologyData) bt.ErrorType {
@@ -513,7 +524,7 @@ func (c *ConnectorAtbus) markTopologyLost(id uint64, now time.Time) {
 	}
 	delay := c.conf.GetBus().GetLostTopologyTimeout().AsDuration()
 	if delay <= 0 {
-		delay = 120 * time.Second
+		delay = fallbackLostTopologyTimeout
 	}
 	p.lostUntil = now.Add(delay)
 	c.schedule(id)
@@ -581,11 +592,11 @@ func (d *busDial) retry(now time.Time, b *pb.AtbusConfigure, connect func()) Cod
 	}
 	delay := b.GetReconnectStartInterval().AsDuration()
 	if delay <= 0 {
-		delay = 8 * time.Second
+		delay = fallbackReconnectStartInterval
 	}
 	limit := b.GetReconnectMaxInterval().AsDuration()
 	if limit <= 0 {
-		limit = 60 * time.Second
+		limit = fallbackReconnectMaxInterval
 	}
 	for i := uint32(0); i < d.tries && delay < limit; i++ {
 		delay += min(delay, limit-delay)
@@ -871,7 +882,7 @@ func expiredAt(at, now time.Time) bool { return !at.IsZero() && !now.Before(at) 
 func (c *ConnectorAtbus) applyEndpointEventLocked(event *BusEvent) {
 	id := event.PeerID
 	switch event.EndpointEvent {
-	case "app_connected":
+	case app.AppEventConnected:
 		if event.Result != OK {
 			return
 		}
@@ -884,7 +895,7 @@ func (c *ConnectorAtbus) applyEndpointEventLocked(event *BusEvent) {
 				c.reloadPeerEndpoint(event.BusEndpoint, dn.GetDiscoveryInfo())
 			}
 		}
-	case "app_disconnected":
+	case app.AppEventDisconnected:
 		delete(c.labelPeers, id)
 		if d := c.dials[id]; d != nil {
 			d.disconnected = true
@@ -1141,15 +1152,15 @@ func limitCommandResponse(out []string, limit uint64) []string {
 		if truncated {
 			continue
 		}
-		if used+8+size >= limit {
+		if used+commandPartOverheadBytes+size >= limit {
 			end = i
-			if used+8 < limit {
-				out[i] = part[:limit-used-8]
+			if used+commandPartOverheadBytes < limit {
+				out[i] = part[:limit-used-commandPartOverheadBytes]
 				end++
 			}
 			truncated = true
 		} else {
-			used += size + 8
+			used += size + commandPartOverheadBytes
 		}
 	}
 	if truncated {
